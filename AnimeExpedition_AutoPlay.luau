@@ -931,20 +931,36 @@ do
 	end
 	-- teams/presets of the player: TeamData has STRING keys ("1"), presets number keys; a never-renamed
 	-- entry has no Name (only DefaultName) -> label it so every player's list is complete
+	-- an unnamed team is shown with its units ("Team 2: Senku, Aizen") so the player can tell them apart
+	local function unitNames(team)
+		local pd, out = pk(Dependencies.PlayerData) or {}, {}
+		for _, id in pairs(type(team.Units) == "table" and team.Units or {}) do
+			local u = (pd.UnitData or {})[id]
+			local info = u and require(RS.Shared.Information.Units)[u.Asset]
+			if u then out[#out + 1] = info and info.DisplayName or u.Asset end
+		end
+		return table.concat(out, ", ")
+	end
 	function taskFarm.entries(list, kind)
 		local out = {}
 		for i = 1, 30 do
 			local v = list and (list[i] or list[tostring(i)])
 			if type(v) == "table" then
-				local n = v.Name ~= "" and v.Name or v.DefaultName
-				out[#out + 1] = { i = i, label = n and tostring(n) or (kind .. " " .. i) }
+				local named = type(v.Name) == "string" and v.Name ~= ""
+				local label = named and v.Name or (kind .. " " .. i)
+				if not named and kind == "Team" then
+					local u = unitNames(v)
+					label = u ~= "" and (label .. ": " .. u) or (label .. " (empty)")
+				end
+				out[#out + 1] = { i = i, label = label, unnamed = not named }
 			end
 		end
 		return out
 	end
 	local function indexByName(list, name, kind)
 		for _, e in ipairs(taskFarm.entries(list, kind)) do
-			if e.label == name then return e.i end
+			-- unnamed: match on "Team 2" alone, its units can change
+			if e.label == name or (e.unnamed and tostring(name):match("^" .. kind .. " (%d+)") == tostring(e.i)) then return e.i end
 		end
 	end
 	-- team + preset of a task; the team is (re)loaded only in the lobby
