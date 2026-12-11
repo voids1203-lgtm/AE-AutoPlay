@@ -929,9 +929,22 @@ do
 	function taskFarm.riftDue()
 		return taskFarm.rift and now() % 3600 < RIFT_LAST_ENTRY and taskFarm.riftLeft() > 0
 	end
-	local function indexByName(list, name)
-		for i, v in pairs(list or {}) do
-			if type(v) == "table" and v.Name == name then return tonumber(i) end
+	-- teams/presets of the player: TeamData has STRING keys ("1"), presets number keys; a never-renamed
+	-- entry has no Name (only DefaultName) -> label it so every player's list is complete
+	function taskFarm.entries(list, kind)
+		local out = {}
+		for i = 1, 30 do
+			local v = list and (list[i] or list[tostring(i)])
+			if type(v) == "table" then
+				local n = v.Name ~= "" and v.Name or v.DefaultName
+				out[#out + 1] = { i = i, label = n and tostring(n) or (kind .. " " .. i) }
+			end
+		end
+		return out
+	end
+	local function indexByName(list, name, kind)
+		for _, e in ipairs(taskFarm.entries(list, kind)) do
+			if e.label == name then return e.i end
 		end
 	end
 	-- team + preset of a task; the team is (re)loaded only in the lobby
@@ -939,13 +952,13 @@ do
 		local t = taskFarm.tasks[name]
 		local pd = pk(Dependencies.PlayerData)
 		if not (t and type(pd) == "table") then return end
-		local preset = indexByName(pd.AutoPlayData and pd.AutoPlayData.Presets, t.preset)
+		local preset = indexByName(pd.AutoPlayData and pd.AutoPlayData.Presets, t.preset, "Preset")
 		-- PlayerData, not Shared.SelectedAutoPlayPreset: that one stayed stale after a switch (seen 2026-12-10)
 		if t.preset and preset and pd.AutoPlayData.SelectedPresetIndex ~= preset then
 			pcall(function() Actions.AutoPlay_SelectPreset(preset) end)
 		end
 		if t.team and not inGame() and taskFarm.loadedTeam ~= t.team then
-			local team = indexByName(pd.TeamData, t.team)
+			local team = indexByName(pd.TeamData, t.team, "Team")
 			if team then
 				pcall(function() Actions.LoadUnitTeam(team, true) end)
 				task.wait(1.5)
@@ -2444,11 +2457,9 @@ local function presetValues()
 	local pd = pk(Dependencies.PlayerData)
 	local list = type(pd) == "table" and pd.AutoPlayData and pd.AutoPlayData.Presets or {}
 	local out, cur = {}, nil
-	for i = 1, 20 do
-		if type(list[i]) == "table" then
-			out[#out + 1] = ("%d. %s"):format(i, tostring(list[i].Name or ("Preset " .. i)))
-			if pd.AutoPlayData.SelectedPresetIndex == i then cur = out[#out] end
-		end
+	for _, e in ipairs(taskFarm.entries(list, "Preset")) do
+		out[#out + 1] = ("%d. %s"):format(e.i, e.label)
+		if pd.AutoPlayData.SelectedPresetIndex == e.i then cur = out[#out] end
 	end
 	return out, cur
 end
@@ -2716,7 +2727,9 @@ do
 		local pd = pk(Dependencies.PlayerData)
 		local list = type(pd) == "table" and (key == "team" and pd.TeamData or pd.AutoPlayData and pd.AutoPlayData.Presets) or {}
 		local out = {}
-		for i = 1, 20 do if type(list[i]) == "table" and list[i].Name then out[#out + 1] = list[i].Name end end
+		for _, e in ipairs(taskFarm.entries(list, key == "team" and "Team" or "Preset")) do
+			if not table.find(out, e.label) then out[#out + 1] = e.label end
+		end
 		for _, t in pairs(taskFarm.tasks) do if t[key] and not table.find(out, t[key]) then table.insert(out, t[key]) end end
 		return out
 	end
