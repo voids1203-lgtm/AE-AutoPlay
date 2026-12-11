@@ -1,0 +1,2879 @@
+--!nocheck
+-- Anime Expedition - Auto Play (orchestration over the game's NATIVE auto play)
+-- Menu: WindUI. Engine: the game's own AutoPlay (places farm->DPS, upgrades).
+-- This script only: launches the chosen mode, turns native auto play on, and
+-- loops on the end screen (Next / Replay / Lobby) per your settings.
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+-- autoexec can run before LocalPlayer exists (seen after a rejoin): wait for it
+local LP = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait() or Players.LocalPlayer
+
+-- STATE is provided by Real's live-reload; make a stub so the file also runs via execute.
+local LIVE_RELOAD = STATE ~= nil
+local STATE = STATE or {
+	onCleanup = function() end,
+	alive = function() return true end,
+	connect = function(signal, fn) return signal:Connect(fn) end,
+}
+STATE.refreshLists = {} -- dropdowns filled from the player's own teams/presets (PlayerData can arrive late)
+
+----------------------------------------------------------------------
+-- Game module handles
+----------------------------------------------------------------------
+-- single instance: a second autoexec copy bails out instead of stacking a 2nd menu
+if not LIVE_RELOAD and getgenv then
+	if getgenv().__AE_AutoPlay_Loaded then return end
+	getgenv().__AE_AutoPlay_Loaded = true
+end
+
+-- autoexec guard: bail out quietly if this isn't Anime Expedition
+local FP = RS:WaitForChild("FusionPackage", 30)
+if not FP then return end
+local Actions = require(FP.Actions)
+local Shared = require(FP.Shared)
+local Dependencies = require(FP.Dependencies)
+local peek = require(FP.Fusion).peek
+local Maps = require(RS.Shared.Information.Maps)
+local Nodes = require(RS:WaitForChild("Nodes"))
+local AutoPlayUtils = require(RS.Shared.Information.AutoPlayUtils)
+
+-- Let the game start waves and skip them by itself (no manual "Start Game" click)
+pcall(function() Actions.ChangeSetting("AutoVoteStart", true) end)
+pcall(function() Actions.ChangeSetting("AutoSkipWaves", true) end)
+
+-- Return to lobby WITHOUT the confirmation dialog.
+-- Actions.GameReturnLobby always opens a modal prompt, which would stall the loop.
+-- This is what the game itself fires once you confirm.
+local function returnToLobby()
+	pcall(function() Nodes.SEND_GAME_REQUEST:FireSelf(nil, "Lobby") end)
+end
+
+-- robust peek (Shared.* are Fusion states; some keys may be nil)
+local function pk(state)
+	if state == nil then return nil end
+	local ok, v = pcall(peek, state)
+	if ok then return v end
+	return nil
+end
+
+local function inGame() return pk(Shared.IsInGame) == true end
+local function queued() return pk(Shared.LocalQueueData) ~= nil end
+local function autoplayOn() return pk(Shared.AutoPlayEnabled) == true end
+
+-- end-of-match result: SessionData.GameResults becomes a table when a match ends
+local function getResult()
+	local sd = pk(Dependencies.SessionData)
+	if type(sd) == "table" then return sd.GameResults end
+	return nil
+end
+
+local function curGamemode()
+	local gms = Shared.GameMapStates
+	if type(gms) == "table" then return pk(gms.Gamemode) end
+	return nil
+end
+local function curWave()
+	local gms = Shared.GameMapStates
+	if type(gms) == "table" then return pk(gms.Wave) or pk(gms.CurrentWave) end
+	return nil
+end
+
+----------------------------------------------------------------------
+-- Mode / map data (read live so it survives game updates)
+----------------------------------------------------------------------
+local GM = Maps.GamemodeTypes or {}
+local MapData = Maps.MapData or {}
+
+-- gamemodes we offer: matchmaking-able, client can queue, not autoplay-blacklisted
+local AUTOPLAY_BLACKLIST = { Expedition = true, Trial = true, Lobby = true, Tournament = true }
+-- preferred display order; only those actually available are shown
+local PREFERRED = {
+	"Story","Raid","BossRush","Challenge","VillainInvasion",
+	"InfernalCult","Infinite","Mastery","Event","SoulFurnace",
+}
+
+local function gamemodeAvailable(gm)
+	local cfg = GM[gm]
+	if type(cfg) ~= "table" then return false end
+	if AUTOPLAY_BLACKLIST[gm] then return false end
+	if cfg.MatchmakingEnabled ~= true then return false end
+	if cfg.ClientCanCreateQueue == false then return false end
+	return true
+end
+
+local function launchableGamemodes()
+	local list, seen = {}, {}
+	for _, gm in ipairs(PREFERRED) do
+		if gamemodeAvailable(gm) then list[#list+1] = gm; seen[gm] = true end
+	end
+	-- append any other available ones not in the preferred list
+	for gm in pairs(GM) do
+		if not seen[gm] and gamemodeAvailable(gm) then list[#list+1] = gm end
+	end
+	if #list == 0 then list = {"Story"} end
+	return list
+end
+
+local function mapsFor(gm)
+	local maps = {}
+	local md = MapData[gm]
+	if type(md) == "table" then
+		for name in pairs(md) do maps[#maps+1] = name end
+		table.sort(maps)
+	end
+	if #maps == 0 then
+		local cfg = GM[gm]
+		local def = cfg and cfg.Config and cfg.Config.MapName
+		maps = { def or "FlowerForest" }
+	end
+	return maps
+end
+
+local function defaultsFor(gm)
+	local cfg = GM[gm]
+	local c = (cfg and cfg.Config) or {}
+	return c.MapName, (c.ActName or ""), (c.Difficulty or "Normal")
+end
+
+----------------------------------------------------------------------
+-- Story chapters: the ordered Story maps, and every act inside them
+----------------------------------------------------------------------
+local STORY_CHAPTERS = {}
+do
+	local ok, list = pcall(function() return Maps:GetOrderedMaps("Story") end)
+	if ok and type(list) == "table" then
+		for _, m in ipairs(list) do
+			if type(m) == "string" then STORY_CHAPTERS[#STORY_CHAPTERS + 1] = m end
+		end
+	end
+	if #STORY_CHAPTERS == 0 then STORY_CHAPTERS = mapsFor("Story") end
+end
+
+local function actsForChapter(mapName)
+	local ok, acts = pcall(function() return Maps:GetAllActNumbers("Story", mapName) end)
+	if ok and type(acts) == "table" and #acts > 0 then return acts end
+	return { 1 }
+end
+
+-- flat ordered list of every {chapter, act} of the story
+local STORY_SEQ = {}
+for ci, map in ipairs(STORY_CHAPTERS) do
+	for _, a in ipairs(actsForChapter(map)) do
+		STORY_SEQ[#STORY_SEQ + 1] = { ch = ci, map = map, act = a }
+	end
+end
+
+local function seqIndexOf(ch, act)
+	for i, e in ipairs(STORY_SEQ) do
+		if e.ch == ch and e.act == act then return i end
+	end
+	return nil
+end
+
+-- Story fallback: after N defeats in a row, grind the same act one chapter earlier
+local STORY_MAX_FAILS = 3   -- defeats in a row before falling back
+local STORY_GRIND_WINS = 3  -- wins on the easier act before retrying
+local STORY_MAX_CYCLES = 3  -- fallback cycles on the same wall before giving up (lobby)
+
+local function chapterLabel(i)
+	return i .. " - " .. (STORY_CHAPTERS[i] or "?")
+end
+
+local story = {
+	enabled = false,
+	startCh = 1,
+	startAct = 1,
+	endCh = math.max(#STORY_CHAPTERS, 1),
+	endAct = 1,
+	idx = nil,
+	endIdx = nil,
+}
+if #STORY_CHAPTERS > 0 then
+	story.startAct = (actsForChapter(STORY_CHAPTERS[1]))[1]
+	local la = actsForChapter(STORY_CHAPTERS[#STORY_CHAPTERS])
+	story.endAct = la[#la]
+end
+
+----------------------------------------------------------------------
+-- Selection state (what the menu has chosen)
+----------------------------------------------------------------------
+local sel = {
+	Gamemode = "Story",
+	MapName = nil,
+	ActName = "Act 1",
+	Difficulty = "Normal",
+	OnVictory = "Next Stage",     -- Next Stage | Replay | Return to Lobby
+	OnDefeat = "Replay",          -- Replay | Return to Lobby
+	AutoAutoPlay = true,          -- turn native auto play on automatically in-match
+	Launch = "Solo",              -- Solo (start now) | Matchmaking (wait for players)
+}
+do
+	local m, a, d = defaultsFor(sel.Gamemode)
+	sel.MapName, sel.ActName, sel.Difficulty = m, a, d
+end
+
+local function buildQueueData()
+	local qd = {
+		Gamemode = sel.Gamemode,
+		MapName = sel.MapName,
+		Difficulty = sel.Difficulty,
+	}
+	if sel.ActName and sel.ActName ~= "" then qd.ActName = sel.ActName end
+	return qd
+end
+
+----------------------------------------------------------------------
+-- WindUI
+----------------------------------------------------------------------
+-- GitHub sometimes answers 504 (HTML page): retry, then fall back to the last good copy on disk
+local WINDUI_CACHE = "AE_WindUI_cache.lua"
+local WindUI
+for i = 1, 3 do
+	-- ?t= busts the executor's HTTP cache, which otherwise replays the failed 504 page
+	local ok, src = pcall(game.HttpGet, game, "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua?t=" .. os.time() .. i)
+	local f = ok and loadstring(src)
+	if f then
+		WindUI = f()
+		pcall(writefile, WINDUI_CACHE, src)
+		break
+	end
+	task.wait(3 * i)
+end
+if not WindUI and isfile and isfile(WINDUI_CACHE) then WindUI = loadstring(readfile(WINDUI_CACHE))() end
+if not WindUI then
+	if getgenv then getgenv().__AE_AutoPlay_Loaded = nil end -- let a later run try again
+	error("WindUI not found (GitHub offline and no local copy)")
+end
+
+WindUI:SetNotificationLower(true) -- push notifications lower on screen
+
+local LOGO = "rbxassetid://130704897830009" -- mountain logo
+local DEFAULT_TOGGLE_KEY = Enum.KeyCode.PageDown
+local DEFAULT_SIZE = UDim2.fromOffset(560, 420)
+
+-- Remember the size the user resized the window to
+local SIZE_FILE = "AE_AutoPlay_size.txt"
+local function loadSavedSize()
+	local ok, data = pcall(function()
+		if isfile and isfile(SIZE_FILE) then return readfile(SIZE_FILE) end
+		return nil
+	end)
+	if ok and type(data) == "string" then
+		local w, h = string.match(data, "^(%d+),(%d+)$")
+		w, h = tonumber(w), tonumber(h)
+		if w and h and w >= 300 and h >= 200 then return UDim2.fromOffset(w, h) end
+	end
+	return nil
+end
+
+local Window = WindUI:CreateWindow({
+	Title = "Anime Expedition",
+	Author = "Auto Play",
+	Icon = LOGO,
+	Size = loadSavedSize() or DEFAULT_SIZE,
+	Theme = "Dark",
+	SideBarWidth = 160,
+	ToggleKey = DEFAULT_TOGGLE_KEY, -- Page Down toggles the menu
+	OpenButton = { -- floating logo shown when the menu is hidden; click reopens
+		Title = "Anime Expedition",
+		Icon = LOGO,
+		CornerRadius = UDim.new(0, 12),
+		StrokeThickness = 2,
+		OnlyMobile = false,
+		Enabled = true,
+		Draggable = true,
+	},
+})
+STATE.onCleanup(function() pcall(function() Window:Destroy() end) end)
+
+-- Pin the floating open-button (logo) to the bottom-left corner
+task.spawn(function()
+	local gui
+	for _ = 1, 40 do
+		gui = ((gethui and gethui()) or game:GetService("CoreGui")):FindFirstChild("WindUI", true)
+		if gui and gui:FindFirstChild("Window") then break end
+		task.wait(0.1)
+	end
+	local root = gui and gui:FindFirstChild("Window") and gui.Window:FindFirstChild("Frame")
+	if not root then return end
+	for _, ch in ipairs(root:GetChildren()) do
+		if ch:IsA("GuiObject") and ch.Name == "Frame" and ch:FindFirstChildWhichIsA("TextButton") then
+			local function pin()
+				ch.AnchorPoint = Vector2.new(0, 1)
+				ch.Position = UDim2.new(0, 20, 1, -20)
+			end
+			pcall(pin)
+			STATE.connect(ch:GetPropertyChangedSignal("Visible"), function()
+				if ch.Visible then pcall(pin) end
+			end)
+			break
+		end
+	end
+end)
+
+-- Notifications: smaller, and pinned to the bottom-right
+local NOTIF_SCALE = 0.62
+task.spawn(function()
+	local parent = (gethui and gethui()) or game:GetService("CoreGui")
+	while STATE.alive() do
+		local ngui = parent:FindFirstChild("WindUI/Notifications")
+		local cont = ngui and ngui:FindFirstChildWhichIsA("Frame")
+		if cont then
+			if not cont:FindFirstChild("AE_NScale") then
+				local s = Instance.new("UIScale")
+				s.Name = "AE_NScale"
+				s.Scale = NOTIF_SCALE
+				s.Parent = cont
+			end
+			pcall(function()
+				cont.AnchorPoint = Vector2.new(1, 1)
+				cont.Position = UDim2.new(1, -16, 1, -16)
+				local list = cont:FindFirstChildWhichIsA("UIListLayout")
+				if list then
+					list.VerticalAlignment = Enum.VerticalAlignment.Bottom
+					list.HorizontalAlignment = Enum.HorizontalAlignment.Right
+				end
+			end)
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- Remember the window size whenever the user resizes it
+task.spawn(function()
+	local last
+	while STATE.alive() do
+		local ok, sz = pcall(function() return Window:GetWindowSize() end)
+		if ok and typeof(sz) == "UDim2" then
+			local w, h = math.floor(sz.X.Offset), math.floor(sz.Y.Offset)
+			if w >= 300 and h >= 200 then
+				local key = w .. "," .. h
+				if key ~= last then
+					last = key
+					pcall(function() if writefile then writefile(SIZE_FILE, key) end end)
+				end
+			end
+		end
+		task.wait(1)
+	end
+end)
+
+local function notify(title, content, dur, icon)
+	pcall(function()
+		WindUI:Notify({ Title = title, Content = content, Duration = dur or 4, Icon = icon or "info" })
+	end)
+end
+
+-- Sidebar: 3 groups so the 8 tabs read as "play / team / tools"
+local SecPlay = Window:Section({ Title = "Play", Icon = "gamepad-2", Opened = true })
+local SecTask = Window:Section({ Title = "Task Farm", Icon = "list-checks", Opened = true })
+local SecTeam = Window:Section({ Title = "Team", Icon = "users", Opened = true })
+local SecTools = Window:Section({ Title = "Tools", Icon = "wrench", Opened = true })
+local TabHome = SecPlay:Tab({ Title = "Home", Icon = "house" })
+local TabStory = SecPlay:Tab({ Title = "Story", Icon = "book-open" })
+local TabChallenge = SecPlay:Tab({ Title = "Challenges", Icon = "swords" })
+local TabEclipse = SecPlay:Tab({ Title = "Eclipse", Icon = "sun" })
+local TabRaid = SecPlay:Tab({ Title = "Raid", Icon = "skull" })
+local TabPlay = SecPlay:Tab({ Title = "Other mode", Icon = "play" })
+local TabUnits = SecTeam:Tab({ Title = "Units", Icon = "shield" })
+local TabSummon = SecTeam:Tab({ Title = "Summon", Icon = "sparkles" })
+local TabWebhook = SecTools:Tab({ Title = "Discord", Icon = "send" })
+local TabSettings = SecTools:Tab({ Title = "Settings", Icon = "settings" })
+local TabManual = TabPlay -- manual buttons live under the free-mode settings
+
+----------------------------------------------------------------------
+-- Accueil tab (status first; the summary and stop button are added at the end of the file)
+----------------------------------------------------------------------
+local statusPara = TabHome:Paragraph({
+	Title = "Right now",
+	Desc = "Idle.",
+	Icon = "activity",
+})
+
+----------------------------------------------------------------------
+-- Autre mode tab (any game mode, played in a loop)
+----------------------------------------------------------------------
+TabPlay:Paragraph({
+	Title = "Play another mode",
+	Desc = "For the Story, use the Story tab instead. Here: pick a mode, then turn on the loop below.",
+})
+TabPlay:Section({ Title = "Mode to play" })
+
+local gmDropdown, mapDropdown, actInput, diffDropdown
+
+gmDropdown = TabPlay:Dropdown({
+	Title = "Game mode",
+	Values = launchableGamemodes(),
+	Value = sel.Gamemode,
+	SearchBarEnabled = true,
+	Callback = function(v)
+		sel.Gamemode = v
+		local m, a, d = defaultsFor(v)
+		sel.MapName, sel.ActName, sel.Difficulty = m, a, d
+		-- refresh dependent controls
+		pcall(function() mapDropdown:Refresh(mapsFor(v)) end)
+		pcall(function() mapDropdown:Select(sel.MapName) end)
+		pcall(function() actInput:Set(sel.ActName) end)
+		pcall(function() diffDropdown:Select(sel.Difficulty) end)
+		pcall(function() gmDropdown:Close() end)
+	end,
+})
+
+mapDropdown = TabPlay:Dropdown({
+	Title = "Map",
+	Values = mapsFor(sel.Gamemode),
+	Value = sel.MapName,
+	SearchBarEnabled = true,
+	Callback = function(v)
+		sel.MapName = v
+		pcall(function() mapDropdown:Close() end)
+	end,
+})
+
+actInput = TabPlay:Input({
+	Title = "Act",
+	Desc = "E.g. Act 1. Leave as is unless you want a specific act.",
+	Value = sel.ActName,
+	Placeholder = "Act 1",
+	Callback = function(v) sel.ActName = v end,
+})
+
+diffDropdown = TabPlay:Dropdown({
+	Title = "Difficulty",
+	Values = { "Normal", "Hard" },
+	Value = sel.Difficulty,
+	Callback = function(v)
+		sel.Difficulty = v
+		pcall(function() diffDropdown:Close() end)
+	end,
+})
+
+local launchDropdown
+launchDropdown = TabPlay:Dropdown({
+	Title = "Launch",
+	Desc = "Solo: the match starts right away. Matchmaking: waits for other players.",
+	Values = { "Solo", "Matchmaking" },
+	Value = sel.Launch,
+	Callback = function(v)
+		sel.Launch = v
+		pcall(function() launchDropdown:Close() end)
+	end,
+})
+
+local winDropdown, lossDropdown
+
+TabPlay:Section({ Title = "After the match" })
+winDropdown = TabPlay:Dropdown({
+	Title = "On victory",
+	Values = { "Next Stage", "Replay", "Return to Lobby" },
+	Value = sel.OnVictory,
+	Callback = function(v)
+		sel.OnVictory = v
+		pcall(function() winDropdown:Close() end)
+	end,
+})
+
+lossDropdown = TabPlay:Dropdown({
+	Title = "On defeat",
+	Values = { "Replay", "Return to Lobby" },
+	Value = sel.OnDefeat,
+	Callback = function(v)
+		sel.OnDefeat = v
+		pcall(function() lossDropdown:Close() end)
+	end,
+})
+
+----------------------------------------------------------------------
+-- The loop
+----------------------------------------------------------------------
+local running = false
+local savedAutoNext -- player's AutoNext setting, restored when the loop stops
+local trySummon -- set by the Summon tab; returns true while it is busy in the lobby
+
+-- Auto Challenge (Regular every 30 min x3, Daily, Weekly) -- played from the lobby before the Story resumes
+local ChallengeInfo = require(RS.Shared.Information.ChallengeInfo)
+local HttpService = game:GetService("HttpService")
+local CHALLENGE_FILE = "AE_AutoPlay_challenge.json"
+local CHALLENGE_TYPES = { "Regular", "Daily", "Weekly" }
+local CHALLENGE_MAX_FAILS = 2 -- per challenge and reset window, then skip it
+local chToggle -- the Challenges tab toggle (the Accueil stop button turns it off)
+local chCfg = { enabled = false, types = { Regular = true, Daily = true, Weekly = true }, fails = {} }
+pcall(function()
+	if isfile(CHALLENGE_FILE) then
+		for k, v in pairs(HttpService:JSONDecode(readfile(CHALLENGE_FILE))) do chCfg[k] = v end
+	end
+end)
+if type(chCfg.fails) ~= "table" then chCfg.fails = {} end
+local function saveChallenge()
+	pcall(function() writefile(CHALLENGE_FILE, HttpService:JSONEncode(chCfg)) end)
+end
+local function serverNow()
+	local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+	return ok and t or os.time()
+end
+local function failKey(cType, idx)
+	return cType .. ":" .. idx .. ":" .. ChallengeInfo:GetResetKey(serverNow(), cType)
+end
+-- next challenge the player can still clear, using the game's own availability rules
+local function nextChallenge()
+	if not chCfg.enabled then return nil end
+	local cd = pk(Dependencies.ChallengeData)
+	local pd = pk(Dependencies.PlayerData)
+	local hist = pd and pd.ChallengeData or {}
+	if type(cd) ~= "table" then return nil end
+	for _, cType in ipairs(CHALLENGE_TYPES) do
+		if chCfg.types[cType] and type(cd[cType]) == "table" then
+			for idx, c in pairs(cd[cType]) do
+				local ok, avail = pcall(function()
+					return ChallengeInfo:IsChallengeAvailable(
+						(hist.ClearHistory or {})[cType] or {},
+						(hist.DailyClearHistory or {})[cType] or {},
+						cType, tonumber(idx), serverNow())
+				end)
+				if ok and avail and (chCfg.fails[failKey(cType, idx)] or 0) < CHALLENGE_MAX_FAILS then
+					return {
+						Gamemode = "Challenge", MapName = c.MapName, ActName = c.ActName,
+						Difficulty = c.Difficulty or "Hard", ChallengeType = cType, ChallengeIndex = tonumber(idx),
+					}
+				end
+			end
+		end
+	end
+end
+local chOnly = false -- loop started by the Challenge/Eclipse tab alone: idle in the lobby instead of launching sel
+local currentChallenge -- the challenge we launched (to count its failures)
+
+-- Eclipse Infinite (Griffith quest): farm Redeemed/Sacrificed souls on the eclipsed Story map.
+-- Cards every 5 waves: one per meter + one neutral. The chosen meter must reach 100% to spawn the final boss.
+local EclipseEvent = require(RS.Shared.Information.Events.EclipseEvent)
+local ReplicaClient = require(RS.Shared.ReplicaClient)
+local ECLIPSE_FILE = "AE_AutoPlay_eclipse.json"
+local ECLIPSE_MAX_FAILS = 3 -- defeats in a row, then stop farming (team too weak)
+local eclToggle
+local eclCfg = { enabled = false, autoCards = true, side = "Redemption", target = 150, fails = 0 }
+pcall(function()
+	if isfile(ECLIPSE_FILE) then
+		for k, v in pairs(HttpService:JSONDecode(readfile(ECLIPSE_FILE))) do eclCfg[k] = v end
+	end
+end)
+local function saveEclipse()
+	pcall(function() writefile(ECLIPSE_FILE, HttpService:JSONEncode(eclCfg)) end)
+end
+local function eclipseSouls()
+	local pd = pk(Dependencies.PlayerData)
+	local q = pd and pd.QuestData and pd.QuestData.EclipseEvent
+	local o = q and q.Quests and q.Quests.Quest and q.Quests.Quest.ObjectiveProgress
+	return o and tonumber(o.OwnSouls) or 0
+end
+local function eclipseMap()
+	local ok, m = pcall(function() return EclipseEvent:GetTaggedMap(serverNow()) end)
+	return ok and m or nil
+end
+local eclSkipMap -- eclipsed map that would not launch (locked chapter): skipped until the eclipse moves
+local function nextEclipse()
+	if not eclCfg.enabled or eclipseSouls() >= eclCfg.target then return nil end
+	local m = eclipseMap()
+	if not m or m == eclSkipMap then return nil end
+	return { Gamemode = "EclipseEvent", MapName = m, ActName = "Act 1", Difficulty = "Hard" }
+end
+
+-- Card scores. Own meter: MeterGain minus how much harder the card makes the run (lost at wave 28
+-- taking every Redemption card: two "+100% enemy HP"). Neutral buffs beat a dangerous meter card.
+local CARD_DANGER = {
+	Redemption1 = 6, Redemption2 = 5, Redemption3 = 3, Redemption4 = 3, Redemption5 = 3,
+	Redemption6 = 3, Redemption7 = 3, Redemption8 = 30, Redemption9 = 2, Redemption10 = 0,
+	Sacrifice1 = 6, Sacrifice2 = 4, Sacrifice3 = 6, Sacrifice4 = 2, Sacrifice5 = 2,
+	Sacrifice6 = 1, Sacrifice7 = 99, Sacrifice8 = 99, Sacrifice9 = 2, Sacrifice10 = 6,
+}
+-- Runs 2-4 (FlowerForest): buffs carried us to wave 45-51 but the meter stalled (92%, 70%, 32% at w26):
+-- bosses give ~10/10 waves, so nearly every pick must be a meter card. Skip Drop wastes a pick.
+local NEUTRAL_VALUE = {
+	Neutral6 = 5, Neutral8 = 5, Neutral7 = 3, Neutral10 = 2, Neutral9 = 1, Neutral1 = -2,
+	Neutral4 = -3, Neutral5 = -3, Neutral2 = -5, Neutral3 = -20,
+}
+local METER_WEIGHT = 2.5
+local function cardScore(c, side)
+	local name = tostring(c.Upgrade or c.Name)
+	if c.MeterType == side then return (tonumber(c.MeterGain) or 0) * METER_WEIGHT - (CARD_DANGER[name] or 5) end
+	if c.MeterType then return -50 end -- the other meter: wrong souls
+	return NEUTRAL_VALUE[name] or 0
+end
+local function pickCard(cards, side)
+	local best, bestScore = 1, -math.huge
+	for i, c in ipairs(cards) do
+		local s = type(c) == "table" and cardScore(c, side) or -100
+		if s > bestScore then best, bestScore = i, s end
+	end
+	return best
+end
+do -- self-check against the cards seen on 2026-11-05
+	local R8 = { Upgrade = "Redemption8", MeterType = "Redemption", MeterGain = 10 }
+	local R10 = { Upgrade = "Redemption10", MeterType = "Redemption", MeterGain = 15 }
+	local S7 = { Upgrade = "Sacrifice7", MeterType = "Sacrifice", MeterGain = 15 }
+	local N6 = { Upgrade = "Neutral6" }
+	local N3 = { Upgrade = "Neutral3", SoulGain = 5 }
+	assert(pickCard({ R8, S7, N6 }, "Redemption") == 3, "pickCard: buff beats +100% HP")
+	assert(pickCard({ R10, S7, N3 }, "Redemption") == 1, "pickCard: safe meter card")
+end
+ReplicaClient.OnNew("CardSelectionPrompt", function(replica)
+	task.spawn(function()
+		local ms = pk(Dependencies.MapState)
+		local p = type(ms) == "table" and ms.Parameters
+		if not eclCfg.autoCards or not p or p.Gamemode ~= "EclipseEvent" then return end
+		task.wait(1)
+		local cards = replica.Data and replica.Data.Parameters and replica.Data.Parameters.Cards or {}
+		if #cards == 0 then return end
+		local i = pickCard(cards, eclCfg.side)
+		pcall(function() replica:FireServer("Response", { i }) end)
+		local c = cards[i]
+		pcall(function() notify("Eclipse", "Map: " .. tostring(c.Name or c.Upgrade), 3, "layers") end)
+	end)
+end)
+
+-- Raid Spirit City Act 4 (hidden act): each run costs 1 Crumbling Fragment (QueueData from Assets.Items.CrumblingFragment).
+-- Fragments: Story HuecoMundo (Hollow Desert) Act 3 = 1 guaranteed per clear (StageDrops) + elite/boss drops.
+local RAID_FILE = "AE_AutoPlay_raid.json"
+local RAID_MAX_FAILS = 3 -- Act 4 defeats in a row, then stop spending fragments
+local FRAG_IDX = seqIndexOf(9, 3) -- HuecoMundo Act 3
+local raidToggle, fragToggle, farmToggle
+-- farm: replay Spirit City Act 1-3 (farmAct 1..3, or 0 = rotate 1 -> 2 -> 3 after each win)
+local raidCfg = { act4 = false, fragFarm = false, fails = 0, farm = false, farmAct = 1, farmCur = 1, farmFails = 0 }
+pcall(function()
+	if isfile(RAID_FILE) then
+		for k, v in pairs(HttpService:JSONDecode(readfile(RAID_FILE))) do raidCfg[k] = v end
+	end
+end)
+local function saveRaid()
+	pcall(function() writefile(RAID_FILE, HttpService:JSONEncode(raidCfg)) end)
+end
+local function fragments()
+	local pd = pk(Dependencies.PlayerData)
+	local it = pd and pd.ItemData and pd.ItemData.CrumblingFragment
+	return it and tonumber(it.Amount) or 0
+end
+local function farmActNow()
+	return raidCfg.farmAct == 0 and (raidCfg.farmCur or 1) or raidCfg.farmAct
+end
+-- Act 4 first (spends a fragment), then the Act 1-3 farm
+local function nextRaid()
+	if raidCfg.act4 and fragments() > 0 then
+		return { Gamemode = "Raid", MapName = "SpiritCity", ActName = "Act 4", Difficulty = "Hard" }
+	end
+	if raidCfg.farm then
+		return { Gamemode = "Raid", MapName = "SpiritCity", ActName = "Act " .. farmActNow(), Difficulty = "Hard" }
+	end
+end
+local function raidClears(act)
+	local pd = pk(Dependencies.PlayerData)
+	local c = pd and pd.CompletedMaps and pd.CompletedMaps.Raid and pd.CompletedMaps.Raid.SpiritCity
+	c = c and c["Act " .. act] and c["Act " .. act].Hard
+	return c and c.ClearCount or 0
+end
+-- first Story act never cleared (the Story run resumes from there)
+local function firstUnclearedIdx()
+	local pd = pk(Dependencies.PlayerData)
+	local done = pd and pd.CompletedMaps and pd.CompletedMaps.Story or {}
+	for i, e in ipairs(STORY_SEQ) do
+		if not (done[e.map] and done[e.map]["Act " .. e.act]) then return i end
+	end
+	return #STORY_SEQ
+end
+
+-- The client rejoins on every lobby<->match transition (new DataModel), so the loop state
+-- must survive in a file, re-read by the autoexec copy of this script.
+local LOOP_FILE = "AE_AutoPlay_loop.json"
+local LOOP_MAX_AGE = 15 * 60 -- shortcut: older state is ignored (a transition takes < 1 min); raise if you queue long matchmaking
+local HttpService = game:GetService("HttpService")
+local lastLoopJson, lastLoopSave = nil, 0
+local function saveLoop()
+	local snap = {
+		running = running, savedAutoNext = savedAutoNext, sel = sel, chOnly = chOnly, currentChallenge = currentChallenge,
+		story = {
+			enabled = story.enabled, idx = story.idx, endIdx = story.endIdx,
+			fails = story.fails, cycles = story.cycles, grindLeft = story.grindLeft, resumeIdx = story.resumeIdx,
+			stuck = story.stuck, farm = story.farm,
+		},
+	}
+	local ok, json = pcall(HttpService.JSONEncode, HttpService, snap)
+	-- rewrite at least every minute so a long match doesn't make the state look stale
+	if not ok or (json == lastLoopJson and os.time() - lastLoopSave < 60) then return end
+	lastLoopJson, lastLoopSave = json, os.time()
+	snap.t = os.time()
+	pcall(function() if writefile then writefile(LOOP_FILE, HttpService:JSONEncode(snap)) end end)
+end
+do
+	local ok, s = pcall(function()
+		if isfile and isfile(LOOP_FILE) then return HttpService:JSONDecode(readfile(LOOP_FILE)) end
+	end)
+	if ok and type(s) == "table" and type(s.t) == "number" and os.time() - s.t < LOOP_MAX_AGE then
+		running = s.running == true
+		savedAutoNext = s.savedAutoNext
+		chOnly = s.chOnly == true
+		currentChallenge = type(s.currentChallenge) == "table" and s.currentChallenge or nil
+		if type(s.sel) == "table" then for k, v in pairs(s.sel) do sel[k] = v end end
+		if type(s.story) == "table" then
+			story.enabled, story.idx, story.endIdx = s.story.enabled == true, s.story.idx, s.story.endIdx
+			story.fails, story.cycles = s.story.fails, s.story.cycles
+			story.grindLeft, story.resumeIdx = s.story.grindLeft, s.story.resumeIdx
+			story.stuck = s.story.stuck == true
+			story.farm = s.story.farm == true
+		end
+	end
+end
+
+local function setStatus(s)
+	pcall(function() statusPara:SetDesc(s) end)
+end
+
+local function waitFor(pred, timeout, step)
+	local t = 0
+	timeout = timeout or 30
+	step = step or 0.3
+	while running and STATE.alive() do
+		saveLoop() -- handleResult changes story.idx then teleports: persist before the rejoin kills us
+		if pred() then return true end
+		task.wait(step)
+		t += step
+		if t >= timeout then return false end
+	end
+	return false
+end
+
+-- Native auto play clusters units around the map anchor, which defaults to the SPAWN:
+-- everything ends up at 0-12% of the path and big late waves walk past. Pick the bend
+-- that keeps the most path in range, in the 30-75% window (winning human runs: DPS at 39-60%).
+local ANCHOR_RANGE = 16 -- ~ Traitor range
+local ANCHOR_WINDOWS = { Story = { 0.15, 0.45 } } -- Story is easy: engage early (player's call)
+local ANCHOR_DEFAULT = { 0.30, 0.75 }
+local ANCHOR_FILE = "AE_AutoPlay_anchors.json" -- anchors WE set: key -> window, so we never touch the player's own
+local anchorDone = {}
+local function bestAnchor(paths, lo, hi)
+	local ANCHOR_LO, ANCHOR_HI = lo or ANCHOR_DEFAULT[1], hi or ANCHOR_DEFAULT[2]
+	local best
+	for _, p in ipairs(paths) do
+		local s, total = {}, 0
+		for i = 1, #p - 1 do
+			local a, b = p[i], p[i + 1]
+			local L = (b - a).Magnitude
+			for d = 0, L - 0.001, 1 do s[#s + 1] = { pos = a + (b - a) * (d / L), dist = total + d } end
+			total += L
+		end
+		for _, c in ipairs(s) do
+			local prog = c.dist / total
+			if prog >= ANCHOR_LO and prog <= ANCHOR_HI then
+				local cov = 0
+				for _, q in ipairs(s) do
+					local dx, dz = q.pos.X - c.pos.X, q.pos.Z - c.pos.Z
+					if dx * dx + dz * dz <= ANCHOR_RANGE * ANCHOR_RANGE then cov += 1 end
+				end
+				c.cov, c.prog = cov, prog
+				-- near-ties (within 5%) go to the earlier spot: engage sooner, keep path behind
+				if not best or cov > best.cov * 1.05 or (cov >= best.cov * 0.95 and prog < best.prog) then best = c end
+			end
+		end
+	end
+	return best
+end
+do -- self-check: straight line -> earliest spot of the window
+	local b = bestAnchor({ { Vector3.new(0, 0, 0), Vector3.new(100, 0, 0) } }, 0.15, 0.45)
+	assert(b and b.prog >= 0.15 and b.prog < 0.2, "bestAnchor self-check")
+end
+
+-- Maps with several paths (Spirit City raid: 4) may send every enemy down one of them:
+-- keep only the paths enemies are on, nil while none is out yet (try again next tick)
+local function usedPaths(paths)
+	if #paths <= 1 then return paths end
+	local hits = {}
+	for _, e in ipairs(workspace:FindFirstChild("Enemies") and workspace.Enemies:GetChildren() or {}) do
+		local ok, pos = pcall(function() return e:GetPivot().Position end)
+		if ok then
+			local bi, bd = nil, math.huge
+			for i, p in ipairs(paths) do
+				for k = 1, #p - 1 do
+					local a, ab = p[k], p[k + 1] - p[k]
+					local q = a + ab * math.clamp((pos - a):Dot(ab) / ab:Dot(ab), 0, 1)
+					local d = Vector3.new(q.X - pos.X, 0, q.Z - pos.Z).Magnitude
+					if d < bd then bi, bd = i, d end
+				end
+			end
+			if bi then hits[bi] = true end
+		end
+	end
+	local out = {}
+	for i, p in ipairs(paths) do if hits[i] then out[#out + 1] = p end end
+	return #out > 0 and out or nil
+end
+
+local function ensureAnchor()
+	pcall(function()
+		local ms = pk(Dependencies.MapState)
+		if type(ms) ~= "table" or type(ms.Paths) ~= "table" then return end
+		local key = AutoPlayUtils:GetMapKey(ms.Parameters, ms.SpawnPartName)
+		local idx = pk(Shared.SelectedAutoPlayPreset) or 1
+		if not key or anchorDone[idx .. key] then return end
+		local paths = usedPaths(ms.Paths)
+		if not paths then return end
+		local win = ANCHOR_WINDOWS[ms.Parameters.Gamemode] or ANCHOR_DEFAULT
+		local tag = win[1] .. "-" .. win[2]
+		local ours = {}
+		pcall(function() if isfile(ANCHOR_FILE) then ours = HttpService:JSONDecode(readfile(ANCHOR_FILE)) end end)
+		local pd = pk(Dependencies.PlayerData)
+		local preset = pd and pd.AutoPlayData and pd.AutoPlayData.Presets[idx]
+		if not preset then return end -- PlayerData not loaded yet: try again next tick
+		anchorDone[idx .. key] = true
+		local fileKey = idx .. ":" .. key
+		if preset.MapAnchors and preset.MapAnchors[key] and (not ours[fileKey] or ours[fileKey] == tag) then
+			return -- the player's own anchor, or ours already up to date
+		end
+		for _, slot in pairs(preset.Slots or {}) do
+			if slot.PlacementZones and slot.PlacementZones[key] then return end -- hand-made zones for this map
+		end
+		local b = bestAnchor(paths, win[1], win[2])
+		if not b then return end
+		local r = Nodes.AUTO_PLAY_SET_ANCHOR:Request(idx, key, { Position = { X = b.pos.X, Y = b.pos.Y, Z = b.pos.Z } })
+		r:Timeout(5)
+		r:Wait()
+		ours[fileKey] = tag
+		pcall(function() writefile(ANCHOR_FILE, HttpService:JSONEncode(ours)) end)
+		notify("Auto Play", ("Anchor %s set at %d%% of the path"):format(key, math.floor(b.prog * 100)), 4, "map-pin")
+	end)
+end
+
+-- The calls at load fail silently when PlayerData isn't there yet (fresh Roblox launch):
+-- without AutoVoteStart the match waits forever on "Start Game?" at wave 0
+local function ensureGameSettings()
+	local pd = pk(Dependencies.PlayerData)
+	local st = type(pd) == "table" and pd.Settings
+	if type(st) ~= "table" then return end
+	if st.AutoVoteStart ~= true then pcall(function() Actions.ChangeSetting("AutoVoteStart", true) end) end
+	if st.AutoSkipWaves ~= true then pcall(function() Actions.ChangeSetting("AutoSkipWaves", true) end) end
+end
+
+local function ensureAutoPlay()
+	ensureGameSettings()
+	ensureAnchor()
+	if sel.AutoAutoPlay and not autoplayOn() then
+		pcall(function() Actions.SetAutoPlayEnabled(true) end)
+	end
+end
+
+-- Start a match.
+-- Solo: create/reuse your own party and start it immediately (no waiting for players).
+-- Matchmaking: join the public queue instead.
+local function launchQueue(qd)
+	pcall(function() Actions.SetQueueData(qd) end)
+	task.wait(0.2)
+	if sel.Launch == "Matchmaking" then
+		pcall(function() Actions.StartMatchmaking(qd) end)
+	else
+		pcall(function() Actions.CancelMatchmaking() end)
+		pcall(function() Actions.PartySetQueueData(qd) end)
+		task.wait(0.15)
+		pcall(function() Actions.PartyStartGame(qd) end)
+	end
+end
+
+----------------------------------------------------------------------
+-- Task Farm: a main farm (Halloween) interrupted by the hourly Rift (xx:00-xx:15, 2 clears/hour).
+-- Each task has its own unit team + auto play preset (looked up by name).
+-- Everything lives in AE_AutoPlay_tasks.json: the client rejoins at every lobby<->match transition.
+----------------------------------------------------------------------
+local taskFarm = {
+	enabled = false,
+	main = "Halloween",
+	rift = true,
+	forge = true,
+	tasks = {
+		-- team/preset names are picked by the player in the Tasks tab (nil = keep the current one)
+		Halloween = {},
+		Rift = {},
+		-- no preset: the script places the units itself
+		Expedition = { map = "SchoolGroundsExpedition", diff = 3 },
+	},
+	riftHour = 0, riftWins = 0, riftLosses = 0, -- this hour; the game allows 2 WINS/hour, a defeat costs nothing
+}
+do
+	local FILE = "AE_AutoPlay_tasks.json"
+	local RIFT_WINS = 2 -- RiftRules.MaxClears
+	-- defeats cost nothing: retry until 2 wins, as long as a run can still start (the rift closes at xx:15)
+	local RIFT_LAST_ENTRY = 14 * 60
+	local FORGE = { { "FinalBoss", 1 }, { "SpeedBoost", 2 } } -- auto-forge recipe ids + priority (player's setup)
+	local RiftRules = require(RS.Shared.RiftRules)
+	local HalloweenEvent = require(RS.Shared.Information.Events.HalloweenEvent)
+	local portals = {}
+	ReplicaClient.OnNew("RiftPortal", function(r) portals[r] = true end)
+	pcall(function()
+		if isfile(FILE) then
+			local s = HttpService:JSONDecode(readfile(FILE))
+			for k, v in pairs(s) do
+				if k == "tasks" then for n, t in pairs(v) do taskFarm.tasks[n] = t end else taskFarm[k] = v end
+			end
+		end
+	end)
+	function taskFarm.save()
+		local snap = {}
+		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg" }) do snap[k] = taskFarm[k] end
+		pcall(function() writefile(FILE, HttpService:JSONEncode(snap)) end)
+	end
+	local function now() return workspace:GetServerTimeNow() end
+	local function hourStart() local t = now() return t - t % 3600 end
+	function taskFarm.riftLeft()
+		local pd = pk(Dependencies.PlayerData)
+		local rc = type(pd) == "table" and pd.RiftClears or {}
+		local st = RiftRules.GetStatus(now(), rc.HourStart, rc.Count, rc.InProgress)
+		if taskFarm.riftHour ~= hourStart() then return st.Remaining end
+		return math.min(st.Remaining, RIFT_WINS - taskFarm.riftWins) -- own count too: Count may update late
+	end
+	-- rift worth going to (clock based: portals only exist in the lobby)
+	function taskFarm.riftDue()
+		return taskFarm.rift and now() % 3600 < RIFT_LAST_ENTRY and taskFarm.riftLeft() > 0
+	end
+	local function indexByName(list, name)
+		for i, v in pairs(list or {}) do
+			if type(v) == "table" and v.Name == name then return tonumber(i) end
+		end
+	end
+	-- team + preset of a task; the team is (re)loaded only in the lobby
+	local function useTask(name)
+		local t = taskFarm.tasks[name]
+		local pd = pk(Dependencies.PlayerData)
+		if not (t and type(pd) == "table") then return end
+		local preset = indexByName(pd.AutoPlayData and pd.AutoPlayData.Presets, t.preset)
+		-- PlayerData, not Shared.SelectedAutoPlayPreset: that one stayed stale after a switch (seen 2026-12-10)
+		if t.preset and preset and pd.AutoPlayData.SelectedPresetIndex ~= preset then
+			pcall(function() Actions.AutoPlay_SelectPreset(preset) end)
+		end
+		if t.team and not inGame() and taskFarm.loadedTeam ~= t.team then
+			local team = indexByName(pd.TeamData, t.team)
+			if team then
+				pcall(function() Actions.LoadUnitTeam(team, true) end)
+				task.wait(1.5)
+			else
+				notify("Task Farm", ("Team '%s' not found"):format(t.team), 6, "alert-triangle")
+			end
+			taskFarm.loadedTeam = t.team
+		end
+		taskFarm.current = name
+		taskFarm.save()
+	end
+	-- Halloween forge: Final Boss 1st, SPA Boost 2nd (else the run never ends)
+	-- true once the game reports both priorities set
+	local function ensureForge()
+		if not taskFarm.forge then return true end
+		-- GameState / GamePlayerState fields are Fusion states themselves: peek each level
+		local gs, ps = pk(Dependencies.GameState), pk(Dependencies.GamePlayerState)
+		local cat = type(gs) == "table" and pk(gs.SoulFurnaceCatalog)
+		local sf = type(ps) == "table" and pk(ps.SoulFurnace)
+		if type(cat) ~= "table" or type(cat.Recipes) ~= "table" or type(sf) ~= "table" then return false end
+		local cur = sf.AutoForgePriorities or {} -- {RecipeId = priority}
+		local done = true
+		for _, f in ipairs(FORGE) do
+			if cat.Recipes[f[1]] and cur[f[1]] ~= f[2] then
+				done = false
+				pcall(function() Actions.SendGameRequest("SetSoulFurnaceAutoForgePriority", f[1], f[2]) end)
+			end
+		end
+		return done
+	end
+	-- Player's rule: on arrival in a match, once auto play (+ forge) is set, restart it once,
+	-- so the run is played with everything on from wave 1. Halloween runs on the lobby server (no rejoin,
+	-- same JobId): the flag is reset by every lobby visit instead.
+	-- Expedition (Payload Defense), from the player's own run 2026-12-10: units stand on the payload
+	-- (Map.PayloadModel.UnitArea), farm (slot 6) first then 1-5. Each defense node removes some of them:
+	-- anything missing is placed again (free). Always Continue, never Extract; cards at random.
+	local EXP_SPOTS = { { 6, 1, 13 }, { 1, 0, -13 }, { 2, 1, -9 }, { 3, 0, 10 }, { 4, -2, -5 }, { 5, 4, -5 } } -- slot, x, z on the area
+	local EXP_WAIT = { Checkpoint = true, Encounter = true } -- statuses where the game waits for Continue
+	local expTry, expContinueAt = {}, 0
+	ReplicaClient.OnNew("CardSelectionPrompt", function(r)
+		task.spawn(function()
+			if not taskFarm.enabled or curGamemode() ~= "Expedition" then return end
+			task.wait(1)
+			local cards = r.Data and r.Data.Parameters and r.Data.Parameters.Cards or {}
+			if #cards > 0 then pcall(function() r:FireServer("Response", { math.random(1, #cards) }) end) end
+		end)
+	end)
+	-- the player wants "Auto-Upgrade Placed Units" only while in Expedition
+	local function setExpUpgrade(on)
+		local pd = pk(Dependencies.PlayerData)
+		local cur = type(pd) == "table" and type(pd.Settings) == "table" and pd.Settings.AutoUpgradeOnPlacement
+		if on and cur ~= true then pcall(function() Actions.ChangeSetting("AutoUpgradeOnPlacement", true) end) end
+		if not on and taskFarm.expUpg and cur ~= false then pcall(function() Actions.ChangeSetting("AutoUpgradeOnPlacement", false) end) end
+		if (taskFarm.expUpg or false) ~= on then taskFarm.expUpg = on; taskFarm.save() end
+	end
+	taskFarm.setExpUpgrade = setExpUpgrade
+	local function expeditionTick()
+		setExpUpgrade(true)
+		if autoplayOn() then pcall(function() Actions.SetAutoPlayEnabled(false) end) end
+		local map = workspace:FindFirstChild("Map")
+		local area = map and map:FindFirstChild("PayloadModel") and map.PayloadModel:FindFirstChild("UnitArea")
+		local pd, gs = pk(Dependencies.PlayerData), pk(Dependencies.GameState)
+		if not (area and type(pd) == "table" and type(pd.HotbarData) == "table" and type(gs) == "table") then return end
+		local placed = {}
+		for _, u in ipairs(workspace:FindFirstChild("Units") and workspace.Units:GetChildren() or {}) do placed[u.Name] = true end
+		local missing = false
+		for _, o in ipairs(EXP_SPOTS) do
+			local id = pd.HotbarData[tostring(o[1])] or pd.HotbarData[o[1]]
+			local asset = id and pd.UnitData and pd.UnitData[id] and pd.UnitData[id].Asset
+			if asset and not placed[asset] then
+				missing = true
+				if os.clock() - (expTry[o[1]] or 0) > 2 then -- not enough yen yet: retried every 2 s
+					expTry[o[1]] = os.clock()
+					-- the server wants the unit's height above the area (+2), as the player's own clicks sent
+					local pos = (area.CFrame * CFrame.new(o[2], area.Size.Y / 2 + 2, o[3])).Position
+					pcall(function()
+						local rep = Nodes.GET_GAME_PLAYER_REPLICA:InvokeSelf()
+						rep:FireServer("SelectSlot", o[1])
+						rep:FireServer("PlaceGameUnit", o[1], CFrame.new(pos))
+					end)
+				end
+				break -- farm first, then 1 -> 5
+			end
+		end
+		if EXP_WAIT[pk(gs.Status)] and not missing and os.clock() - expContinueAt > 5 and getResult() == nil then
+			expContinueAt = os.clock()
+			setStatus("Task Farm: Expedition → Continue")
+			pcall(function() Actions.Expedition_Continue() end)
+		end
+	end
+	local restarted = false
+	-- in a match, every second: auto play, forge, restart once, leave Halloween when the rift opens
+	function taskFarm.tick()
+		local ms = pk(Dependencies.MapState)
+		local gm = curGamemode() or (type(ms) == "table" and ms.Parameters and ms.Parameters.Gamemode)
+		if not gm then return end -- still loading
+		if gm == "Expedition" then
+			-- the rift comes first (2 wins/hour), as for Halloween
+			if taskFarm.riftDue() and getResult() == nil then
+				setStatus("Task Farm: the rift is open → back to lobby")
+				saveLoop()
+				returnToLobby()
+				waitFor(function() return not inGame() end, 15)
+				return true
+			end
+			useTask("Expedition")
+			expeditionTick()
+			return
+		end
+		setExpUpgrade(false)
+		useTask(gm == "Rift" and "Rift" or taskFarm.main)
+		if not autoplayOn() then pcall(function() Actions.SetAutoPlayEnabled(true) end) end
+		local ready = autoplayOn() and (gm ~= "SoulFurnace" or ensureForge())
+		-- not in a rift: a restart there used up one of the 2 hourly entries (12:00: Count 2 after 1 win)
+		if ready and not restarted and gm ~= "Rift" and getResult() == nil then
+			restarted = true
+			setStatus("Task Farm: auto play ready → restarting the match")
+			pcall(function() Actions.GameRestart(true) end)
+			return
+		end
+		if gm == "SoulFurnace" then
+			if taskFarm.riftDue() and getResult() == nil then
+				setStatus("Task Farm: the rift is open → back to lobby")
+				saveLoop()
+				returnToLobby()
+				-- Halloween runs on the lobby server: leaving takes a moment, never re-send in a tight loop
+				waitFor(function() return not inGame() end, 15)
+				return true
+			end
+		end
+	end
+	local lastRes
+	function taskFarm.onResult(res)
+		if res == lastRes then -- same result seen again: don't count / restart twice
+			waitFor(function() return getResult() ~= res end, 20)
+			return
+		end
+		lastRes = res
+		-- the game's own AutoRetry setting replays by itself (a lost rift doesn't use a clear): only step in to leave
+		local pd = pk(Dependencies.PlayerData)
+		local autoRetry = type(pd) == "table" and type(pd.Settings) == "table" and pd.Settings.AutoRetry == true
+		local leave
+		if res.Gamemode == "Rift" then
+			if taskFarm.riftHour ~= hourStart() then taskFarm.riftHour, taskFarm.riftWins, taskFarm.riftLosses = hourStart(), 0, 0 end
+			if res.Victory then taskFarm.riftWins += 1 else taskFarm.riftLosses += 1 end
+			taskFarm.save()
+			leave = taskFarm.riftLeft() <= 0 or now() % 3600 >= 15 * 60 -- closed at xx:15: no replay possible
+			setStatus(("Task Farm: rift %s (wins %d/%d, losses %d) → %s"):format(res.Victory and "won" or "lost",
+				taskFarm.riftWins, RIFT_WINS, taskFarm.riftLosses, leave and "lobby" or "replaying"))
+		else
+			leave = taskFarm.riftDue()
+			setStatus(("Task Farm: %s done → %s"):format(taskFarm.main, leave and "lobby (rift)" or "replaying"))
+		end
+		if leave or res.RestartDisabled then
+			returnToLobby()
+		elseif not autoRetry then
+			pcall(function() Actions.GameRestart(true) end)
+		elseif res.Gamemode == "Rift" and res.Victory then
+			-- Replay unless the game's AutoRetry already did (a second restart could use up an entry)
+			task.wait(3)
+			if getResult() == res then pcall(function() Actions.GameRestart(true) end) end
+		end
+		saveLoop()
+		waitFor(function() return getResult() ~= res end, 30)
+	end
+	local claimedAt = 0
+	function taskFarm.lobby()
+		restarted = false
+		setExpUpgrade(false)
+		if taskFarm.riftDue() then
+			local mine, free, open
+			for r in pairs(portals) do
+				local d = r.Data
+				if d and d.IsActive then
+					open = true
+					if table.find(d.Players or {}, LP) then mine = r
+					elseif #(d.Players or {}) == 0 then free = r end
+				end
+			end
+			if mine then
+				setStatus("Task Farm: in the rift, starting…")
+				pcall(function()
+					local party = Nodes.PARTY_GET_CURRENT_REPLICA:InvokeSelf()
+					if party then party:FireServer("StartGame") end
+				end)
+				waitFor(function() return inGame() end, 20)
+				return
+			end
+			if free then
+				useTask("Rift")
+				setStatus("Task Farm: entering the rift (solo)…")
+				free:FireServer("EnterRift")
+				waitFor(function() return table.find(free.Data.Players or {}, LP) ~= nil end, 10)
+				-- the portal makes a PUBLIC party with a 60 s countdown: start now so nobody joins (solo only)
+				pcall(function()
+					local party = Nodes.PARTY_GET_CURRENT_REPLICA:InvokeSelf()
+					if party then party:FireServer("StartGame") end
+				end)
+				waitFor(function() return inGame() end, 30)
+				return
+			end
+			-- solo only: every open portal has other players -> wait for them to leave; not open yet -> wait a bit
+			if open or now() % 3600 < 60 then
+				setStatus(open and "Task Farm: rift portals taken, waiting for an empty one…"
+					or "Task Farm: the rift is opening…")
+				task.wait(2)
+				return
+			end
+			-- no portal open after the first minute (closed / not this server): back to the main farm
+		end
+		useTask(taskFarm.main)
+		if taskFarm.main == "Halloween" then
+			if os.clock() - claimedAt > 300 then
+				claimedAt = os.clock()
+				pcall(function() Actions.ClaimQuestCategories(HalloweenEvent.QuestCategories) end)
+			end
+			setStatus("Task Farm: launching Halloween…")
+			local qd = HalloweenEvent.QueueData
+			pcall(function() Actions.CancelMatchmaking() end) -- always solo (own party), never the public queue
+			pcall(function() Actions.SetQueueData(qd) end)
+			pcall(function() Actions.PartySetQueueData(qd) end)
+			task.wait(0.15)
+			pcall(function() Actions.PartyStartGame(qd) end)
+			waitFor(function() return inGame() or queued() end, 20)
+		elseif taskFarm.main == "Expedition" then
+			local t = taskFarm.tasks.Expedition
+			setStatus("Task Farm: launching Expedition…")
+			local qd = { Gamemode = "Expedition", MapName = t.map, DifficultyLevel = t.diff }
+			pcall(function() Actions.CancelMatchmaking() end)
+			pcall(function() Actions.SetQueueData(qd) end)
+			pcall(function() Actions.PartySetQueueData(qd) end)
+			task.wait(0.15)
+			pcall(function() Actions.PartyStartGame(qd) end)
+			waitFor(function() return inGame() or queued() end, 20)
+		end
+	end
+	if taskFarm.enabled then running = true end -- survives rejoins/crashes even when the loop file is stale
+end
+
+local lastHandledResult
+local function handleResult(res)
+	if taskFarm.enabled then taskFarm.onResult(res) return end
+	local win = res.Victory == true
+	local yen = res.TotalYen or res.Yen
+	local parts = { win and "Victory" or "Defeat" }
+	if yen then parts[#parts+1] = "Yen: " .. tostring(yen) end
+	if res.TotalKills then parts[#parts+1] = "Kills: " .. tostring(res.TotalKills) end
+	notify("Match over", table.concat(parts, "  |  "), 5, win and "trophy" or "skull")
+	setStatus("Match over: " .. (win and "VICTORY" or "DEFEAT"))
+
+	-- A challenge never touches the Story counters: back to the lobby, which picks the next challenge or resumes the Story
+	if res.Gamemode == "Challenge" then
+		if res == lastHandledResult then
+			waitFor(function() return getResult() ~= res end, 20)
+			return
+		end
+		lastHandledResult = res
+		local c = currentChallenge
+		if not win and c then
+			local k = failKey(c.ChallengeType, c.ChallengeIndex)
+			chCfg.fails[k] = (chCfg.fails[k] or 0) + 1
+			saveChallenge()
+		end
+		currentChallenge = nil
+		setStatus(("Challenge %s → back to lobby"):format(win and "cleared" or "failed"))
+		saveLoop()
+		returnToLobby()
+		waitFor(function() return not inGame() end, 30)
+		return
+	end
+
+	-- Raid Act 4: back to the lobby, which spends the next fragment or goes back to farming them
+	if res.Gamemode == "Raid" and res.ActName == "Act 4" and raidCfg.act4 then
+		if res == lastHandledResult then
+			waitFor(function() return getResult() ~= res end, 20)
+			return
+		end
+		lastHandledResult = res
+		raidCfg.fails = win and 0 or (raidCfg.fails or 0) + 1
+		if raidCfg.fails >= RAID_MAX_FAILS then
+			raidCfg.act4 = false
+			pcall(function() raidToggle:Set(false) end)
+			notify("Raid", ("%d losses in a row on Act 4: no more fragments spent."):format(raidCfg.fails), 8, "alert-triangle")
+		end
+		saveRaid()
+		setStatus(("Raid Act 4 %s (%d fragments) → back to lobby"):format(win and "won" or "lost", fragments()))
+		saveLoop()
+		returnToLobby()
+		waitFor(function() return not inGame() end, 30)
+		return
+	end
+
+	-- Raid farm Act 1-3: replay in place; lobby when the act changes, a challenge is up or Act 4 can be paid
+	if res.Gamemode == "Raid" and res.ActName ~= "Act 4" and raidCfg.farm then
+		if res == lastHandledResult then
+			waitFor(function() return getResult() ~= res end, 20)
+			return
+		end
+		lastHandledResult = res
+		local played = tonumber(tostring(res.ActName or ""):match("%d+")) or farmActNow()
+		raidCfg.farmFails = win and 0 or (raidCfg.farmFails or 0) + 1
+		if win and raidCfg.farmAct == 0 then raidCfg.farmCur = played % 3 + 1 end
+		if raidCfg.farmFails >= RAID_MAX_FAILS then
+			raidCfg.farm = false
+			pcall(function() farmToggle:Set(false) end)
+			notify("Raid", ("%d losses in a row on Act %d: farm stopped."):format(raidCfg.farmFails, played), 8, "alert-triangle")
+			if chOnly and not (chCfg.enabled or eclCfg.enabled or raidCfg.act4) then running = false end
+		end
+		saveRaid()
+		local nxt = raidCfg.farm and nextRaid()
+		local stay = nxt and nxt.ActName == res.ActName and not nextChallenge() and not res.RestartDisabled
+		setStatus(("Raid Act %d %s (%d wins) → %s"):format(played, win and "won" or "lost", raidClears(played), stay and "replaying" or "back to lobby"))
+		saveLoop()
+		if stay then
+			pcall(function() Actions.GameRestart(true) end)
+			waitFor(function() return getResult() == nil end, 20)
+		else
+			returnToLobby()
+			waitFor(function() return not inGame() end, 30)
+		end
+		return
+	end
+
+	-- Eclipse: back to the lobby every time (the eclipsed map moves every 30 min), the lobby relaunches it
+	if res.Gamemode == "EclipseEvent" then
+		if res == lastHandledResult then
+			waitFor(function() return getResult() ~= res end, 20)
+			return
+		end
+		lastHandledResult = res
+		eclCfg.fails = win and 0 or (eclCfg.fails or 0) + 1
+		if eclCfg.fails >= ECLIPSE_MAX_FAILS then
+			eclCfg.enabled = false
+			pcall(function() eclToggle:Set(false) end)
+			notify("Eclipse", ("%d losses in a row: farm stopped (team too weak)."):format(eclCfg.fails), 8, "alert-triangle")
+			if chOnly and not chCfg.enabled then running = false end
+		end
+		saveEclipse()
+		setStatus(("Eclipse %s (%d / %d souls) → back to lobby"):format(win and "won" or "lost", eclipseSouls(), eclCfg.target))
+		saveLoop()
+		returnToLobby()
+		waitFor(function() return not inGame() end, 30)
+		return
+	end
+
+	-- Story run takes over the progression
+	if story.enabled and story.idx and story.endIdx then
+		-- same result table seen again (waitFor timed out): don't count it twice
+		if res == lastHandledResult then
+			waitFor(function() return getResult() ~= res end, 20)
+			return
+		end
+		lastHandledResult = res
+		local function replay()
+			if res.RestartDisabled then
+				returnToLobby() -- the lobby branch relaunches sel (= this act)
+			else
+				pcall(function() Actions.GameRestart(true) end)
+			end
+		end
+		local function goTo(idx, why)
+			local prev = STORY_SEQ[story.idx]
+			story.idx = idx
+			local t = STORY_SEQ[idx]
+			setStatus(("Story %s → chapter %d (%s) act %d"):format(why, t.ch, t.map, t.act))
+			sel.Gamemode, sel.MapName, sel.ActName = "Story", t.map, "Act " .. t.act
+			if prev and prev.map == t.map and prev.act + 1 == t.act and res.HasNextStage then
+				pcall(function() Actions.GameNext() end)
+			else
+				returnToLobby() -- other map/act: relaunch from the lobby with sel
+			end
+		end
+		local function stopStuck(msg)
+			notify("Story", msg, 8, "alert-triangle")
+			setStatus("Story: " .. msg)
+			running = false
+			story.enabled = false
+			story.grindLeft = nil
+			story.stuck = true -- lets Auto Summon kick in (units too weak)
+			saveLoop() -- before the lobby teleport kills this copy
+			returnToLobby()
+		end
+		if not win and sel.OnDefeat ~= "Replay" then
+			stopStuck("defeat → stop (setting: return to lobby)")
+		elseif story.grindLeft and story.grindLeft > 0 then
+			-- grinding an easier act so units level up, then back to the wall
+			if win then
+				story.grindLeft -= 1
+				story.fails = 0
+			else
+				story.fails = (story.fails or 0) + 1
+			end
+			if (story.fails or 0) >= STORY_MAX_FAILS then
+				stopStuck("Stuck: even the training act is lost. Stopping in the lobby.")
+			elseif story.grindLeft <= 0 then
+				story.grindLeft = nil
+				goTo(story.resumeIdx, "training done, new attempt")
+			else
+				setStatus(("Story: training (%d wins left)"):format(story.grindLeft))
+				replay()
+			end
+		elseif not win then
+			story.fails = (story.fails or 0) + 1
+			if story.fails >= STORY_MAX_FAILS then
+				story.fails = 0
+				story.cycles = (story.cycles or 0) + 1
+				if story.cycles > STORY_MAX_CYCLES then
+					stopStuck("Stuck: team too weak even after training. Stopping in the lobby.")
+				else
+					-- same act one chapter earlier: already beaten, gives unit XP
+					local cur = STORY_SEQ[story.idx]
+					story.resumeIdx = story.idx
+					story.grindLeft = STORY_GRIND_WINS
+					goTo(seqIndexOf(cur.ch - 1, cur.act) or math.max(1, story.idx - 1), "too many losses, training")
+				end
+			else
+				setStatus(("Story: defeat %d/%d → replaying"):format(story.fails, STORY_MAX_FAILS))
+				replay()
+			end
+		else
+			story.fails, story.cycles = 0, 0
+			if story.idx >= story.endIdx and (story.farm or (raidCfg.fragFarm and story.idx == FRAG_IDX)) then
+				-- farm the last act (Spear / Crumbling fragments...); lobby for a raid or a challenge that's up
+				if nextRaid() or nextChallenge() then
+					setStatus("Story farm: victory → lobby (raid / challenge)")
+					saveLoop()
+					returnToLobby()
+				elseif story.farm then
+					local t = STORY_SEQ[story.idx]
+					setStatus(("Story farm: %s act %d won → replaying"):format(t.map, t.act))
+					replay()
+				else
+					setStatus(("Fragment farm: %d → replaying"):format(fragments()))
+					replay()
+				end
+			elseif story.idx >= story.endIdx then
+				setStatus("Story finished.")
+				notify("Story", "Story finished!", 5, "trophy")
+				running = false
+				story.enabled = false
+				saveLoop()
+				returnToLobby()
+			else
+				goTo(story.idx + 1, "")
+			end
+		end
+		waitFor(function() return getResult() == nil end, 20)
+		return
+	end
+
+	local choice = win and sel.OnVictory or sel.OnDefeat
+
+	if choice == "Next Stage" then
+		if win and res.HasNextStage then
+			setStatus("Victory → next act")
+			pcall(function() Actions.GameNext() end)
+		else
+			setStatus("No next act → back to lobby")
+			returnToLobby()
+			running = false
+		end
+	elseif choice == "Replay" then
+		setStatus((win and "Victory" or "Defeat") .. " → replaying")
+		pcall(function() Actions.GameRestart(true) end)
+	else -- Return to Lobby
+		setStatus("Back to lobby (loop stopped)")
+		returnToLobby()
+		running = false
+	end
+
+	-- wait for the result to clear before next iteration (avoids double-processing)
+	waitFor(function() return getResult() == nil end, 20)
+end
+
+-- index in STORY_SEQ of the Story act actually being played (nil outside Story)
+local function playingSeqIdx()
+	local ms = pk(Dependencies.MapState)
+	local p = type(ms) == "table" and ms.Parameters
+	if not p or p.Gamemode ~= "Story" then return nil end
+	for i, e in ipairs(STORY_SEQ) do
+		if e.map == p.MapName and "Act " .. e.act == p.ActName then return i end
+	end
+end
+
+local function loopStep()
+	if inGame() then
+		-- the game's "Next" sometimes replays the same act (seen on WestCity Act 1 -> 1):
+		-- never let the run count an act it isn't playing, relaunch the right one from the lobby
+		local cur = story.enabled and playingSeqIdx()
+		if cur and story.idx and cur ~= story.idx and getResult() == nil then
+			local t = STORY_SEQ[story.idx]
+			setStatus(("Wrong act started, relaunching chapter %d act %d from the lobby"):format(t.ch, t.act))
+			sel.Gamemode, sel.MapName, sel.ActName = "Story", t.map, "Act " .. t.act
+			saveLoop()
+			returnToLobby()
+			waitFor(function() return not inGame() end, 30)
+			return
+		end
+		if not taskFarm.enabled then ensureAutoPlay() end
+		local res = getResult()
+		if res then
+			handleResult(res)
+		else
+			local w = curWave()
+			setStatus(("In match: %s  |  wave %s  |  auto play %s"):format(
+				tostring(curGamemode() or sel.Gamemode),
+				tostring(w or "?"),
+				autoplayOn() and "ON" or "off"))
+			-- wait until the match ends
+			-- keep retrying: auto play / anchor can fail while the match is still loading
+			local last = 0
+			waitFor(function()
+				if taskFarm.enabled then
+					-- own presets: no auto anchor; checked every second (rift opening)
+					if os.clock() - last > 1 then last = os.clock(); ensureGameSettings(); if taskFarm.tick() then return true end end
+				elseif os.clock() - last > 5 then last = os.clock(); ensureAutoPlay() end
+				return getResult() ~= nil or not inGame()
+			end, 1800, 0.5)
+		end
+	else
+		-- in lobby
+		ensureGameSettings()
+		if getResult() ~= nil then
+			-- stale result lingering, clear by waiting
+			waitFor(function() return getResult() == nil end, 10)
+			return
+		end
+		local okS, busy = pcall(function() return trySummon and trySummon() end)
+		if okS and busy then task.wait(1) return end -- yield: loopStep is called back-to-back
+		if getgenv and getgenv().__AE_LobbyBusy then -- another autoexec script (trait rolls) needs the lobby
+			setStatus("Lobby: a task (trait reroll) is running…")
+			task.wait(1)
+			return
+		end
+		if queued() then
+			setStatus("Queued: the match is about to start…")
+			waitFor(function() return inGame() end, 60)
+		else
+			if taskFarm.enabled then taskFarm.lobby() return end -- Task Farm owns the lobby
+			-- challenges first (they expire), then whatever the loop was doing
+			local ch = nextChallenge()
+			if ch then
+				currentChallenge = ch
+				saveLoop()
+				setStatus(("Challenge %s #%d: %s %s (%s)"):format(ch.ChallengeType, ch.ChallengeIndex, ch.MapName, ch.ActName, ch.Difficulty))
+				launchQueue(ch)
+				waitFor(function() return inGame() or queued() end, 20)
+				return
+			end
+			local rq = nextRaid()
+			if rq then
+				setStatus(rq.ActName == "Act 4" and ("Raid Spirit City Act 4 (%d fragments)…"):format(fragments())
+					or ("Raid Spirit City %s (farm)…"):format(rq.ActName))
+				launchQueue(rq)
+				waitFor(function() return inGame() or queued() end, 20)
+				return
+			end
+			if eclCfg.enabled and eclipseSouls() >= eclCfg.target then
+				eclCfg.enabled = false
+				saveEclipse()
+				pcall(function() eclToggle:Set(false) end)
+				notify("Eclipse", ("%d souls: go see Broken Falcon on Crimson Shore for the trade!"):format(eclipseSouls()), 15, "trophy")
+			end
+			local ecl = nextEclipse()
+			if ecl then
+				setStatus(("Eclipse: %s (%d / %d souls)…"):format(ecl.MapName, eclipseSouls(), eclCfg.target))
+				launchQueue(ecl)
+				if not waitFor(function() return inGame() or queued() end, 20) and running then
+					eclSkipMap = ecl.MapName -- probably a chapter not unlocked yet
+					notify("Eclipse", ecl.MapName .. " won't start (chapter locked?): waiting for the next eclipse.", 6, "alert-triangle")
+				end
+				return
+			end
+			if chOnly and not story.enabled then
+				setStatus("Challenges / Eclipse: nothing to do, waiting…")
+				waitFor(function() return nextChallenge() ~= nil or nextEclipse() ~= nil or nextRaid() ~= nil end, 60, 5)
+				return
+			end
+			if story.enabled and story.idx then
+				local t = STORY_SEQ[story.idx]
+				if t then
+					sel.Gamemode, sel.MapName, sel.ActName = "Story", t.map, "Act " .. t.act
+				end
+			end
+			local qd = buildQueueData()
+			setStatus(("Launching %s / %s %s (%s)…"):format(qd.Gamemode, qd.MapName, qd.ActName or "", sel.Launch))
+			launchQueue(qd)
+			waitFor(function() return inGame() or queued() end, 20)
+		end
+	end
+end
+
+task.spawn(function()
+	while STATE.alive() do
+		saveLoop()
+		-- the game's AutoNext jumps to the next act before we see the result: the loop owns progression while on
+		if running and savedAutoNext == nil then
+			local pd = pk(Dependencies.PlayerData)
+			savedAutoNext = type(pd) == "table" and type(pd.Settings) == "table" and pd.Settings.AutoNext == true
+			pcall(function() Actions.ChangeSetting("AutoNext", false) end)
+		elseif not running and savedAutoNext ~= nil then
+			if savedAutoNext then pcall(function() Actions.ChangeSetting("AutoNext", true) end) end
+			savedAutoNext = nil
+		end
+		if running then
+			local ok, err = pcall(loopStep)
+			if not ok then
+				setStatus("Error: " .. tostring(err))
+				task.wait(1)
+			end
+			task.wait(0.1) -- a step that returns at once (no yield inside) must not spin: it froze the client
+		else
+			task.wait(0.4)
+		end
+	end
+end)
+
+TabPlay:Section({ Title = "Loop" })
+TabPlay:Toggle({
+	Title = "Play this mode in a loop",
+	Desc = "Launches the chosen mode, plays it with the game's Auto Play, then starts again.",
+	Icon = "power",
+	Value = running and not story.enabled, -- restored loop after a rejoin shows as on
+	Callback = function(on)
+		if on == running then return end -- creation callback / no change: no notification spam
+		running = on
+		if on then
+			notify("Auto Play", "Loop started.", 3, "play")
+			setStatus("Loop started.")
+		else
+			notify("Auto Play", "Loop stopped.", 3, "pause")
+			setStatus("Loop stopped.")
+		end
+	end,
+})
+
+----------------------------------------------------------------------
+-- Story tab : run the story from a start chapter/act to an end one
+----------------------------------------------------------------------
+-- a Story run restored after a rejoin: show where it really is, not the defaults
+if story.enabled and STORY_SEQ[story.idx or 0] and STORY_SEQ[story.endIdx or 0] then
+	local s, e = STORY_SEQ[story.idx], STORY_SEQ[story.endIdx]
+	story.startCh, story.startAct, story.endCh, story.endAct = s.ch, s.act, e.ch, e.act
+end
+
+local storyStatus = TabStory:Paragraph({
+	Title = "Story run",
+	Desc = "Plays every act in order, from start to end.",
+	Icon = "map",
+})
+TabStory:Section({ Title = "Start" })
+
+local chapterValues = {}
+for i = 1, #STORY_CHAPTERS do chapterValues[i] = chapterLabel(i) end
+
+local function actValues(ch)
+	local t = {}
+	for _, a in ipairs(actsForChapter(STORY_CHAPTERS[ch] or "")) do t[#t + 1] = "Act " .. a end
+	return t
+end
+
+local startChDd, startActDd, endChDd, endActDd
+
+local function refreshStoryStatus()
+	pcall(function()
+		storyStatus:SetDesc(("From %s, act %d   →   to %s, act %d"):format(
+			chapterLabel(story.startCh), story.startAct, chapterLabel(story.endCh), story.endAct))
+	end)
+end
+
+startChDd = TabStory:Dropdown({
+	Title = "Chapter",
+	Values = chapterValues,
+	Value = chapterLabel(story.startCh),
+	Callback = function(v)
+		story.startCh = tonumber(string.match(v, "^(%d+)")) or 1
+		story.startAct = (actsForChapter(STORY_CHAPTERS[story.startCh]))[1]
+		pcall(function() startActDd:Refresh(actValues(story.startCh)) end)
+		pcall(function() startActDd:Select("Act " .. story.startAct) end)
+		pcall(function() startChDd:Close() end)
+		refreshStoryStatus()
+	end,
+})
+
+startActDd = TabStory:Dropdown({
+	Title = "Act",
+	Values = actValues(story.startCh),
+	Value = "Act " .. story.startAct,
+	Callback = function(v)
+		story.startAct = tonumber(string.match(v, "(%d+)")) or 1
+		pcall(function() startActDd:Close() end)
+		refreshStoryStatus()
+	end,
+})
+
+TabStory:Section({ Title = "End" })
+endChDd = TabStory:Dropdown({
+	Title = "Chapter",
+	Values = chapterValues,
+	Value = chapterLabel(story.endCh),
+	Callback = function(v)
+		story.endCh = tonumber(string.match(v, "^(%d+)")) or #STORY_CHAPTERS
+		local acts = actsForChapter(STORY_CHAPTERS[story.endCh])
+		story.endAct = acts[#acts]
+		pcall(function() endActDd:Refresh(actValues(story.endCh)) end)
+		pcall(function() endActDd:Select("Act " .. story.endAct) end)
+		pcall(function() endChDd:Close() end)
+		refreshStoryStatus()
+	end,
+})
+
+endActDd = TabStory:Dropdown({
+	Title = "Act",
+	Values = actValues(story.endCh),
+	Value = "Act " .. story.endAct,
+	Callback = function(v)
+		story.endAct = tonumber(string.match(v, "(%d+)")) or 1
+		pcall(function() endActDd:Close() end)
+		refreshStoryStatus()
+	end,
+})
+
+TabStory:Button({
+	Title = "Whole Story (chapter 1 to " .. #STORY_CHAPTERS .. ")",
+	Desc = "Sets the start to ch.1 act 1 and the end to the last act.",
+	Icon = "list-checks",
+	Callback = function()
+		story.startCh = 1
+		story.startAct = (actsForChapter(STORY_CHAPTERS[1]))[1]
+		story.endCh = #STORY_CHAPTERS
+		local la = actsForChapter(STORY_CHAPTERS[story.endCh])
+		story.endAct = la[#la]
+		pcall(function() startChDd:Select(chapterLabel(story.startCh)) end)
+		pcall(function() startActDd:Refresh(actValues(story.startCh)) end)
+		pcall(function() startActDd:Select("Act " .. story.startAct) end)
+		pcall(function() endChDd:Select(chapterLabel(story.endCh)) end)
+		pcall(function() endActDd:Refresh(actValues(story.endCh)) end)
+		pcall(function() endActDd:Select("Act " .. story.endAct) end)
+		refreshStoryStatus()
+	end,
+})
+
+TabStory:Section({ Title = "Run" })
+TabStory:Toggle({
+	Title = "Run the Story",
+	Desc = "Plays every act in order up to the end, then stops.",
+	Icon = "power",
+	Value = story.enabled == true, -- restored run shows as on
+	Callback = function(on)
+		if on and story.enabled then return end -- already running (restored): keep its position
+		if on then
+			story.idx = seqIndexOf(story.startCh, story.startAct)
+			story.endIdx = seqIndexOf(story.endCh, story.endAct)
+			if not story.idx or not story.endIdx or story.endIdx < story.idx then
+				story.enabled = false
+				running = false
+				notify("Story", "Invalid start / end.", 4, "alert-triangle")
+				return
+			end
+			story.enabled = true
+			story.fails, story.cycles, story.grindLeft, story.resumeIdx, story.stuck = 0, 0, nil, nil, false
+			sel.Gamemode = "Story"
+			running = true
+			notify("Story", ("Story started (%d acts).") :format(story.endIdx - story.idx + 1), 3, LOGO)
+			setStatus("Story started.")
+		else
+			story.enabled = false
+			running = false
+			setStatus("Story stopped.")
+		end
+	end,
+})
+
+TabStory:Toggle({
+	Title = "Farm the end act forever",
+	Desc = "Once the end act is won, replays it forever (e.g. start = end = Hollow Desert Act 2 for Spear Fragments).",
+	Icon = "repeat",
+	Value = story.farm == true,
+	Callback = function(on)
+		story.farm = on
+		saveLoop()
+	end,
+})
+
+refreshStoryStatus()
+
+----------------------------------------------------------------------
+-- Summon tab : auto summon up to 3 wanted units when they are on a banner
+----------------------------------------------------------------------
+local UnitsInfo = require(RS.Shared.Information.Units)
+local BannerInfo = require(RS.Shared.Information.BannerInfo)
+local SUMMON_FILE = "AE_AutoPlay_summon.json"
+local SUMMON_BANNERS = { "Standard", "Mini" } -- the gem banners
+local SUMMON_BATCH = 10
+local summonCfg = { enabled = false, onlyWhenStuck = true, budget = 0, spent = 0, wanted = { "", "", "" } } -- no holes: JSON + ipairs
+pcall(function()
+	if isfile(SUMMON_FILE) then
+		for k, v in pairs(HttpService:JSONDecode(readfile(SUMMON_FILE))) do summonCfg[k] = v end
+	end
+end)
+if type(summonCfg.wanted) ~= "table" then summonCfg.wanted = {} end
+for i = 1, 3 do summonCfg.wanted[i] = summonCfg.wanted[i] or "" end
+local function saveSummon()
+	pcall(function() writefile(SUMMON_FILE, HttpService:JSONEncode(summonCfg)) end)
+end
+
+-- dropdown values: summonable Legendary+ units, "Display (Asset)"
+local WANT_RARITY = { Legendary = true, Mythic = true, Secret = true }
+local unitChoices, labelToAsset = { "(none)" }, {}
+for asset, u in pairs(UnitsInfo) do
+	if type(u) == "table" and u.Type == "Unit" and WANT_RARITY[u.Rarity] and type(u.Summonable) == "table" and next(u.Summonable) then
+		local label = ("%s (%s)"):format(u.DisplayName or asset, asset)
+		unitChoices[#unitChoices + 1] = label
+		labelToAsset[label] = asset
+	end
+end
+table.sort(unitChoices, function(a, b) return a == "(none)" or (b ~= "(none)" and a < b) end)
+local function assetLabel(asset)
+	for label, a in pairs(labelToAsset) do if a == asset then return label end end
+	return "(none)"
+end
+
+local function gems()
+	local pd = pk(Dependencies.PlayerData)
+	return pd and pd.ItemData and pd.ItemData.Gem and pd.ItemData.Gem.Amount or 0
+end
+local function ownedCount(asset)
+	local pd, n = pk(Dependencies.PlayerData), 0
+	for _, u in pairs(pd and pd.UnitData or {}) do if u.Asset == asset then n += 1 end end
+	return n
+end
+-- first wanted unit (in priority order) that we don't own and that sits on a gem banner now
+local function findTarget()
+	local bd = pk(Dependencies.BannerData)
+	for i = 1, 3 do
+		local asset = summonCfg.wanted[i]
+		if type(asset) == "string" and asset ~= "" and ownedCount(asset) == 0 then
+			for _, banner in ipairs(SUMMON_BANNERS) do
+				local pool = bd and bd[banner] and bd[banner].CurrentPool
+				for _, list in pairs(pool or {}) do
+					for _, e in ipairs(list) do
+						if e.Asset == asset then return asset, banner end
+					end
+				end
+			end
+		end
+	end
+end
+
+-- walk (not teleport) to the summon area, like a player would
+local function walkToSummon()
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or not root then return false end
+	local best, bestD
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("BasePart") and string.find(string.lower(d.Name), "summon") then
+			local dist = (d.Position - root.Position).Magnitude
+			if not bestD or dist < bestD then best, bestD = d, dist end
+		end
+	end
+	if not best then return false end
+	if bestD < 12 then return true end
+	local goal = best.Position
+	local ok, path = pcall(function()
+		local p = game:GetService("PathfindingService"):CreatePath({ AgentRadius = 2, AgentCanJump = true })
+		p:ComputeAsync(root.Position, goal)
+		return p
+	end)
+	local points = (ok and path.Status == Enum.PathStatus.Success) and path:GetWaypoints() or { { Position = goal } }
+	for _, wp in ipairs(points) do
+		if not STATE.alive() or inGame() then return false end
+		if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+		hum:MoveTo(wp.Position)
+		local t0 = os.clock()
+		while (root.Position - wp.Position).Magnitude > 4 and os.clock() - t0 < 6 do task.wait(0.1) end
+	end
+	return (root.Position - goal).Magnitude < 15
+end
+
+local summonBusy, summonRetryAt = false, 0
+trySummon = function()
+	if summonBusy then return true end
+	if not summonCfg.enabled or inGame() or os.clock() < summonRetryAt then return false end
+	if summonCfg.onlyWhenStuck and not story.stuck then return false end
+	local asset, banner = findTarget()
+	if not asset then return false end
+	local bi = BannerInfo.Banners[banner]
+	local cost = bi and bi.Cost or 50
+	local left = math.min(summonCfg.budget - summonCfg.spent, gems())
+	if left < cost then return false end
+	summonBusy = true
+	task.spawn(function()
+		pcall(function()
+			notify("Summon", ("%s is on the %s banner: summoning"):format(asset, banner), 5, "sparkles")
+			walkToSummon()
+			task.wait(1 + math.random())
+			while STATE.alive() and summonCfg.enabled and not inGame() and ownedCount(asset) == 0 do
+				left = math.min(summonCfg.budget - summonCfg.spent, gems())
+				local n = math.min(SUMMON_BATCH, math.floor(left / cost))
+				if n < 1 then break end
+				-- reserve BEFORE rolling: a late debit or a rejoin can never push us past the budget
+				local reserved = n * cost
+				summonCfg.spent += reserved
+				saveSummon()
+				local before = gems()
+				task.spawn(function() pcall(Actions.Summon, banner, n) end) -- never let it block the loop
+				local t0 = os.clock()
+				while STATE.alive() and gems() == before and os.clock() - t0 < 15 do task.wait(0.25) end
+				local paid = math.max(0, before - gems())
+				if paid == 0 then break end -- refused or very late: keep the reservation (count high, never low)
+				if paid > reserved then -- real price was higher than BannerInfo says
+					summonCfg.spent += paid - reserved
+					cost = math.max(cost, math.ceil(paid / n))
+					saveSummon()
+				end
+				task.wait(3 + math.random() * 2) -- results animation
+			end
+			local got = ownedCount(asset) > 0
+			notify("Summon", got and ("%s obtained!"):format(asset) or ("No %s (spent %d / %d gems)"):format(asset, summonCfg.spent, summonCfg.budget), 8, got and "trophy" or "x")
+		end)
+		summonRetryAt = os.clock() + 60 -- one session per minute at most, success or not (no walk/notify spam)
+		summonBusy = false
+	end)
+	return true
+end
+
+local summonStatus = TabSummon:Paragraph({
+	Title = "Auto Summon",
+	Desc = "In the lobby, if a wanted unit is on the Standard/Mini banner, walks to Summon and rolls (within your gem budget).",
+	Icon = "sparkles",
+})
+for i = 1, 3 do
+	local dd
+	dd = TabSummon:Dropdown({
+		Title = ("Priority %d"):format(i),
+		Values = unitChoices,
+		Value = assetLabel(summonCfg.wanted[i]),
+		Callback = function(v)
+			summonCfg.wanted[i] = labelToAsset[v] or ""
+			saveSummon()
+			pcall(function() dd:Close() end)
+		end,
+	})
+end
+TabSummon:Slider({
+	Title = "Max gems to spend",
+	Value = { Min = 0, Max = 20000, Default = summonCfg.budget },
+	Step = 50,
+	Callback = function(v) summonCfg.budget = v; saveSummon() end,
+})
+TabSummon:Toggle({
+	Title = "Only when the Story is stuck",
+	Desc = "Only summons when the Story gives up because the team is too weak.",
+	Value = summonCfg.onlyWhenStuck,
+	Callback = function(on) summonCfg.onlyWhenStuck = on; saveSummon() end,
+})
+TabSummon:Button({
+	Title = "Reset the counter",
+	Desc = "The budget starts again from 0 gems spent.",
+	Icon = "rotate-ccw",
+	Callback = function() summonCfg.spent = 0; saveSummon() end,
+})
+TabSummon:Toggle({
+	Title = "Enable auto Summon",
+	Icon = "power",
+	Value = summonCfg.enabled,
+	Callback = function(on) summonCfg.enabled = on; saveSummon() end,
+})
+task.spawn(function()
+	while STATE.alive() do
+		if not running then pcall(trySummon) end -- the loop calls it itself in the lobby
+		pcall(function()
+			local a, b = findTarget()
+			summonStatus:SetDesc(("Gems %d  |  spent %d / %d  |  %s"):format(gems(), summonCfg.spent, summonCfg.budget,
+				a and (a .. " on " .. b) or "no wanted unit on the banners"))
+		end)
+		task.wait(5)
+	end
+end)
+
+----------------------------------------------------------------------
+-- Challenges tab
+----------------------------------------------------------------------
+local chStatus = TabChallenge:Paragraph({
+	Title = "Auto challenges",
+	Desc = "Plays every challenge still available (Regular x3 every 30 min, Daily, Weekly), then resumes the Story.",
+	Icon = "swords",
+})
+chToggle = TabChallenge:Toggle({
+	Title = "Enable challenges",
+	Desc = "Also starts the loop if it's off (it then waits in the lobby between resets).",
+	Icon = "power",
+	Value = chCfg.enabled,
+	Callback = function(on)
+		chCfg.enabled = on
+		saveChallenge()
+		if on and not running then
+			chOnly, running = true, true
+		elseif not on and chOnly and not eclCfg.enabled then
+			chOnly, running = false, false
+		end
+	end,
+})
+TabChallenge:Section({ Title = "Types to play" })
+for _, cType in ipairs(CHALLENGE_TYPES) do
+	TabChallenge:Toggle({
+		Title = cType,
+		Value = chCfg.types[cType] ~= false,
+		Callback = function(on) chCfg.types[cType] = on; saveChallenge() end,
+	})
+end
+TabChallenge:Button({
+	Title = "Retry skipped challenges",
+	Desc = ("A challenge lost %d times is skipped until its reset."):format(CHALLENGE_MAX_FAILS),
+	Icon = "rotate-ccw",
+	Callback = function() chCfg.fails = {}; saveChallenge() end,
+})
+task.spawn(function()
+	while STATE.alive() do
+		pcall(function()
+			local cd = pk(Dependencies.ChallengeData) or {}
+			local pd = pk(Dependencies.PlayerData) or {}
+			local hist = pd.ChallengeData or {}
+			local lines = {}
+			for _, cType in ipairs(CHALLENGE_TYPES) do
+				for idx, c in pairs(cd[cType] or {}) do
+					local ok, avail, why = pcall(function()
+						return ChallengeInfo:IsChallengeAvailable((hist.ClearHistory or {})[cType] or {},
+							(hist.DailyClearHistory or {})[cType] or {}, cType, tonumber(idx), serverNow())
+					end)
+					local skipped = (chCfg.fails[failKey(cType, idx)] or 0) >= CHALLENGE_MAX_FAILS
+					local state = skipped and "skipped" or (ok and avail and "dispo") or (why == "DailyLimit" and "daily limit") or "fait"
+					lines[#lines + 1] = ("%s #%s  %s %s  -  %s"):format(cType, tostring(idx), tostring(c.MapName), tostring(c.ActName), state)
+				end
+			end
+			chStatus:SetDesc(#lines > 0 and table.concat(lines, "\n") or "No challenge data (go through the lobby once).")
+		end)
+		task.wait(10)
+	end
+end)
+
+----------------------------------------------------------------------
+-- Eclipse tab (Griffith quest)
+----------------------------------------------------------------------
+local eclStatus = TabEclipse:Paragraph({
+	Title = "Eclipse Infinite (Griffith quest)",
+	Desc = "Farms souls on the eclipsed map and picks the cards. 150 souls → trade at the Broken Falcon NPC (Crimson Shore).",
+	Icon = "sun",
+})
+eclToggle = TabEclipse:Toggle({
+	Title = "Farm souls",
+	Desc = "Plays the eclipsed map in a loop until the goal (after challenges, before the Story).",
+	Icon = "power",
+	Value = eclCfg.enabled,
+	Callback = function(on)
+		if on == eclCfg.enabled then return end -- creation callback
+		eclCfg.enabled = on
+		eclCfg.fails = 0
+		eclSkipMap = nil
+		saveEclipse()
+		if on and not running then
+			chOnly, running = true, true
+		elseif not on and chOnly and not chCfg.enabled then
+			chOnly, running = false, false
+		end
+	end,
+})
+TabEclipse:Section({ Title = "Settings" })
+TabEclipse:Dropdown({
+	Title = "Souls to farm",
+	Desc = "Redemption → Silver Falcon (buff)  •  Sacrifice → 5th God Hand (DPS)",
+	Values = { "Redemption", "Sacrifice" },
+	Value = eclCfg.side,
+	Callback = function(v) eclCfg.side = v; saveEclipse() end,
+})
+TabEclipse:Toggle({
+	Title = "Pick cards automatically",
+	Desc = "Takes your meter's card unless it's too dangerous, otherwise a neutral buff (+35% damage…).",
+	Value = eclCfg.autoCards ~= false,
+	Callback = function(on) eclCfg.autoCards = on; saveEclipse() end,
+})
+task.spawn(function()
+	while STATE.alive() do
+		pcall(function()
+			local lines = { ("Souls: %d / %d (%s)"):format(eclipseSouls(), eclCfg.target, eclCfg.side) }
+			local m = eclipseMap()
+			lines[#lines + 1] = "Eclipsed map: " .. (m and (Maps:GetMapDisplayName(m) or m) or "?")
+				.. (m and m == eclSkipMap and " (won't start)" or "")
+			if inGame() and curGamemode() == "EclipseEvent" then
+				local okR, rep = pcall(function() return Nodes.GET_GAME_REPLICA:InvokeSelf() end)
+				local d = okR and rep and rep.Data
+				if d then
+					lines[#lines + 1] = ("In match: wave %s  •  Redemption %s %%  •  Sacrifice %s %%"):format(
+						tostring(d.Wave), tostring(d.Redemption or 0), tostring(d.Sacrifice or 0))
+				end
+			end
+			lines[#lines + 1] = ("Losses in a row: %d / %d"):format(eclCfg.fails or 0, ECLIPSE_MAX_FAILS)
+			eclStatus:SetDesc(table.concat(lines, "\n"))
+		end)
+		task.wait(3)
+	end
+end)
+
+----------------------------------------------------------------------
+-- Raid tab (Spirit City: Act 1-3 farm, hidden Act 4 + Crumbling Fragment farm)
+----------------------------------------------------------------------
+local raidStatus = TabRaid:Paragraph({
+	Title = "Raid Spirit City",
+	Desc = "…",
+	Icon = "skull",
+})
+local function loopStillNeeded() return chCfg.enabled or eclCfg.enabled or raidCfg.act4 or raidCfg.farm end
+local FARM_CHOICES = { "Act 1", "Act 2", "Act 3", "Act 1 → 3 (rotation)" }
+TabRaid:Section({ Title = "Farm Act 1 to 3" })
+farmToggle = TabRaid:Toggle({
+	Title = "Farm the raid",
+	Desc = ("Replays the chosen act on Hard, after challenges. %d losses in a row → stop."):format(RAID_MAX_FAILS),
+	Icon = "repeat",
+	Value = raidCfg.farm == true,
+	Callback = function(on)
+		if on == (raidCfg.farm == true) then return end -- creation callback
+		raidCfg.farm = on
+		raidCfg.farmFails = 0
+		saveRaid()
+		if on and not running then
+			chOnly, running = true, true
+		elseif not on and chOnly and not loopStillNeeded() then
+			chOnly, running = false, false
+		end
+		saveLoop()
+	end,
+})
+-- farm left on (file) but loop state lost/expired after a rejoin or crash: pick the farm back up
+if raidCfg.farm and not running then chOnly, running = true, true end
+TabRaid:Dropdown({
+	Title = "Act",
+	Values = FARM_CHOICES,
+	Value = FARM_CHOICES[raidCfg.farmAct == 0 and 4 or raidCfg.farmAct],
+	Callback = function(v)
+		raidCfg.farmAct = v == FARM_CHOICES[4] and 0 or tonumber(v:match("%d"))
+		raidCfg.farmCur = 1
+		saveRaid()
+	end,
+})
+TabRaid:Paragraph({
+	Title = "Drops",
+	Desc = "Act 1: Ichigo / Kenpachi equipment 5% each (pity 20)\nAct 2: Ichigo 5% (pity 20)\nAct 3: Kenpachi 1% (pity 35)\nAll: 125 gems, Raid + Spirit City tokens (10 / 15 / 20)",
+	Icon = "gift",
+})
+TabRaid:Section({ Title = "Act 4 (hidden): fragments" })
+fragToggle = TabRaid:Toggle({
+	Title = "Farm fragments",
+	Desc = "Advances the Story to Hollow Desert Act 3, then replays it (1 guaranteed fragment per win).",
+	Icon = "gem",
+	Value = raidCfg.fragFarm == true,
+	Callback = function(on)
+		if on == (raidCfg.fragFarm == true) then return end -- creation callback
+		raidCfg.fragFarm = on
+		saveRaid()
+		if on then
+			story.idx = math.min(firstUnclearedIdx(), FRAG_IDX)
+			story.endIdx = FRAG_IDX
+			story.enabled = true
+			story.fails, story.cycles, story.grindLeft, story.resumeIdx, story.stuck = 0, 0, nil, nil, false
+			sel.Gamemode = "Story"
+			chOnly, running = false, true
+			local t = STORY_SEQ[story.idx]
+			notify("Raid", ("Fragment farm: Story from ch.%d act %d."):format(t.ch, t.act), 4, "gem")
+		else
+			if story.endIdx == FRAG_IDX then story.enabled = false end
+			if loopStillNeeded() then chOnly = true else running = false end
+		end
+		saveLoop()
+	end,
+})
+raidToggle = TabRaid:Toggle({
+	Title = "Play Act 4 as soon as I have a fragment",
+	Desc = ("Priority after challenges. %d losses in a row → stop."):format(RAID_MAX_FAILS),
+	Icon = "swords",
+	Value = raidCfg.act4 == true,
+	Callback = function(on)
+		if on == (raidCfg.act4 == true) then return end
+		raidCfg.act4 = on
+		raidCfg.fails = 0
+		saveRaid()
+		if on and not running then
+			chOnly, running = true, true
+		elseif not on and chOnly and not loopStillNeeded() then
+			chOnly, running = false, false
+		end
+	end,
+})
+task.spawn(function()
+	while STATE.alive() do
+		pcall(function()
+			local lines = {
+				("Farm: %s  •  %s  •  losses in a row %d / %d"):format(raidCfg.farm and "ON" or "OFF",
+					raidCfg.farmAct == 0 and ("rotation (next: Act %d)"):format(farmActNow()) or ("Act %d"):format(raidCfg.farmAct),
+					raidCfg.farmFails or 0, RAID_MAX_FAILS),
+				("Wins: Act 1 = %d  •  Act 2 = %d  •  Act 3 = %d"):format(raidClears(1), raidClears(2), raidClears(3)),
+				("Fragments : %d"):format(fragments()),
+			}
+			local cur = story.enabled and STORY_SEQ[story.idx or 0]
+			if raidCfg.fragFarm then
+				lines[#lines + 1] = cur and ("Farm: Story ch.%d %s act %d (target ch.9 act 3)"):format(cur.ch, cur.map, cur.act)
+					or "Farm: paused (Story stopped)"
+			end
+			lines[#lines + 1] = ("Act 4: %s  •  losses in a row %d / %d"):format(raidCfg.act4 and "ON" or "OFF", raidCfg.fails or 0, RAID_MAX_FAILS)
+			raidStatus:SetDesc(table.concat(lines, "\n"))
+		end)
+		task.wait(3)
+	end
+end)
+
+----------------------------------------------------------------------
+-- Discord webhook: one embed per finished match (victory/defeat, time, damage, rewards)
+----------------------------------------------------------------------
+local hookCfg -- read by the Accueil summary
+do -- scoped: the main chunk is near Luau's 200-locals limit
+local Maps = Maps or require(RS.Shared.Information.Maps)
+local WEBHOOK_FILE = "AE_AutoPlay_webhook.json"
+local HOOK_SECTIONS = { -- key, label: what the player can show/hide in the embed
+	{ "player", "Player (name + level)" },
+	{ "stats", "Stats (wave, time, damage, kills)" },
+	{ "currency", "Currencies (gems, XP, gold)" },
+	{ "rewards", "Rewards (items, rerolls…)" },
+	{ "units", "Hotbar units (level + XP gained)" },
+	{ "playerlvl", "Player level + XP gained" },
+}
+hookCfg = { url = "", enabled = false, defeats = true, show = {} }
+pcall(function()
+	if isfile(WEBHOOK_FILE) then
+		for k, v in pairs(HttpService:JSONDecode(readfile(WEBHOOK_FILE))) do hookCfg[k] = v end
+	end
+end)
+if type(hookCfg.show) ~= "table" then hookCfg.show = {} end
+for _, s in ipairs(HOOK_SECTIONS) do
+	if hookCfg.show[s[1]] == nil then hookCfg.show[s[1]] = true end
+end
+local function saveHook()
+	pcall(function() writefile(WEBHOOK_FILE, HttpService:JSONEncode(hookCfg)) end)
+end
+-- only real Discord webhooks: never post game data to an arbitrary URL
+local function validHookUrl(u)
+	return type(u) == "string"
+		and (u:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+$")
+			or u:match("^https://%a*%.?discord%.com/api/webhooks/%d+/[%w_%-]+$")
+			or u:match("^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+$")) ~= nil
+end
+assert(validHookUrl("https://discord.com/api/webhooks/123/abc_DEF-9") and not validHookUrl("https://evil.com/api/webhooks/1/a"), "webhook url self-check")
+
+local UNIT_MAX_LEVEL = require(RS.Shared.Information.UnitLevelInfo).MaxLevel or 50
+local PLAYER_MAX_LEVEL = require(RS.Shared.Information.PlayerLevelInfo).MaxLevel or 1000
+local function fmtNum(n)
+	n = tonumber(n) or 0
+	for _, s in ipairs({ { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }) do
+		if n >= s[1] then return ("%.2f%s"):format(n / s[1], s[2]) end
+	end
+	return tostring(math.floor(n))
+end
+local function fmtTime(s)
+	s = math.floor(tonumber(s) or 0)
+	return ("%02d:%02d"):format(s // 60, s % 60)
+end
+
+-- wave isn't in GameResults: sample it during the match (GET_GAME_REPLICA hangs in the lobby -> inGame() guard)
+local hookWave, hookMaxWave, hookHp
+task.spawn(function()
+	while STATE.alive() do
+		if inGame() then
+			pcall(function()
+				local d = Nodes.GET_GAME_REPLICA:InvokeSelf().Data
+				hookWave, hookMaxWave, hookHp = d.Wave, d.MaxWave, d.BaseHealth
+			end)
+		end
+		task.wait(2)
+	end
+end)
+
+local function buildEmbed(res)
+	local pd = pk(Dependencies.PlayerData) or {}
+	local items = pd.ItemData or {}
+	local win = res.Victory == true
+	local gained, first = {}, {}
+	for _, r in pairs(res.Rewards or {}) do
+		local a, n = r.Asset or (r.Data and r.Data.Asset), tonumber(r.Amount) or 0
+		if a then
+			gained[a] = (gained[a] or 0) + n
+			if r.FirstTimeReward then first[a] = (first[a] or 0) + n end
+		end
+	end
+	local rewardLines = {}
+	for a, n in pairs(gained) do
+		if a ~= "Gem" and a ~= "Gold" and a ~= "PlayerEXP" and a ~= "UnitEXP" then
+			rewardLines[#rewardLines + 1] = ("%s +%s%s"):format(a, fmtNum(n), first[a] and " ★" or "")
+		end
+	end
+	table.sort(rewardLines)
+	local okName, mapName = pcall(function() return Maps:GetMapDisplayName(res.MapName) end)
+	-- hotbar units in slot order: "Traitor — Lvl 47 (+500 XP)" / "LvL max"
+	local unitGain = {}
+	for _, u in pairs(res.GainedUnitExp or {}) do
+		if u.UnitID then unitGain[u.UnitID] = (unitGain[u.UnitID] or 0) + (tonumber(u.EXP) or 0) end
+	end
+	local unitLines = {}
+	for slot = 1, 6 do
+		local id = (pd.HotbarData or {})[tostring(slot)] or (pd.HotbarData or {})[slot]
+		local u = id and (pd.UnitData or {})[id]
+		if u then
+			local info = UnitsInfo[u.Asset]
+			local name = info and info.DisplayName or u.Asset
+			local lvl = tonumber(u.Level) or 0
+			local lvlTxt = lvl >= UNIT_MAX_LEVEL and "LvL max" or ("Lvl " .. lvl)
+			unitLines[#unitLines + 1] = ("%s — %s (+%s XP)"):format(name, lvlTxt, fmtNum(unitGain[id] or 0))
+		end
+	end
+	local plvl = tonumber(pd.Level) or 0
+	local function inl(name, value) return { name = name, value = tostring(value), inline = true } end
+	local show, fields = hookCfg.show, {}
+	local function add(f) fields[#fields + 1] = f end
+	if show.player then add({ name = "Player", value = ("%s (level %s)"):format(LP.DisplayName, tostring(pd.Level or "?")) }) end
+	if show.stats then
+		local w = res.Wave or hookWave
+		add(inl("Wave", w and (hookMaxWave and (w .. "/" .. hookMaxWave) or w) or "?"))
+		add(inl("Time", fmtTime(res.TotalTime)))
+		add(inl("Damage", fmtNum(res.TotalDamage)))
+		add(inl("Kills", fmtNum(res.TotalKills)))
+	end
+	if show.currency then
+		add(inl("Gems", ("%s  (+%s)"):format(fmtNum(items.Gem and items.Gem.Amount), fmtNum(gained.Gem))))
+		add(inl("XP", ("%s  (+%s)"):format(fmtNum(pd.Exp), fmtNum(gained.PlayerEXP))))
+		add(inl("Gold", ("+%s"):format(fmtNum(gained.Gold))))
+	end
+	if show.playerlvl then
+		add({ name = "Player level", value = ("%s (+%s XP)"):format(plvl >= PLAYER_MAX_LEVEL and "LvL max" or ("Lvl " .. plvl), fmtNum(gained.PlayerEXP)) })
+	end
+	if show.units and #unitLines > 0 then add({ name = "Units", value = table.concat(unitLines, "\n") }) end
+	if show.rewards then add({ name = "Rewards", value = #rewardLines > 0 and table.concat(rewardLines, "\n") or "none" }) end
+	return {
+		title = win and "Victory" or "Defeat",
+		color = win and 0x57F287 or 0xED4245,
+		description = ("**%s**  |  %s  |  %s  |  %s"):format(okName and mapName or tostring(res.MapName), tostring(res.ActName), tostring(res.Difficulty), tostring(res.Gamemode)),
+		fields = fields,
+		-- legend only when a listed reward actually carries a star (gem/gold first-clear bonuses aren't listed)
+		footer = { text = "Anime Expedition AutoPlay" .. (show.rewards and table.concat(rewardLines):find("★") and "  •  ★ = first clear" or "") },
+		timestamp = DateTime.now():ToIsoDate(),
+	}
+end
+
+local function postHook(embed)
+	if not validHookUrl(hookCfg.url) then return false, "invalid webhook URL" end
+	local ok, resp = pcall(request, {
+		Url = hookCfg.url,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = HttpService:JSONEncode({ username = "AE AutoPlay", embeds = { embed } }),
+	})
+	if not ok then return false, tostring(resp) end
+	local code = type(resp) == "table" and resp.StatusCode
+	return code == 200 or code == 204, code and ("HTTP " .. code) or tostring(resp)
+end
+
+-- one post per result table (same Heartbeat watch as the recorder: with AutoNext a result lives ~0.09 s)
+task.spawn(function()
+	local posted, lastResAt, prevWave, params, prevHp, bag = nil, 0, nil, nil, nil, nil
+	-- item amounts at run start: rewards of a run with no result screen = the difference
+	local function snap()
+		local pd, t = pk(Dependencies.PlayerData) or {}, {}
+		for a, it in pairs(pd.ItemData or {}) do t[a] = tonumber(type(it) == "table" and it.Amount) or 0 end
+		t.PlayerEXP = tonumber(pd.Exp) or 0
+		return t
+	end
+	while STATE.alive() do
+		local res = getResult()
+		if type(res) == "table" and res ~= posted then lastResAt = os.clock() end
+		-- the game's AutoRetry replays a finished match with no result screen (rift 16:05, Halloween since 16:17):
+		-- the wave falling back from >= 10 is then the only trace -> post it, rewards = item difference
+		if inGame() and hookWave ~= prevWave then
+			if prevWave and prevWave >= math.min(hookMaxWave or 10, 10) and (hookWave or 0) < prevWave
+				and os.clock() - lastResAt > 10 and type(res) ~= "table"
+				and not (params and params.Gamemode == "Expedition") then -- Expedition: every node restarts its waves
+				local now, rewards = snap(), {}
+				for a, n in pairs(now) do
+					if bag and n > (bag[a] or 0) then rewards[#rewards + 1] = { Asset = a, Amount = n - (bag[a] or 0) } end
+				end
+				res = { Victory = (hookMaxWave and prevWave >= hookMaxWave) or (prevHp or 0) > 0, Rewards = rewards,
+					MapName = params and params.MapName, ActName = params and params.ActName, Difficulty = params and params.Difficulty,
+					Gamemode = (params and params.Gamemode or "?") .. " (no result screen)" }
+				res.Wave, lastResAt = prevWave, os.clock()
+			end
+			if (hookWave or 0) <= 1 then bag = snap() end
+			prevWave = hookWave -- never write hookWave here: setting it back to the max re-fired every sample (17:07 spam)
+		end
+		if hookHp then prevHp = hookHp end
+		if inGame() and not params then
+			local ms = pk(Dependencies.MapState)
+			params = type(ms) == "table" and ms.Parameters or nil
+		elseif not inGame() then
+			params, prevWave, bag = nil, nil, nil
+		end
+		if type(res) == "table" and res ~= posted then
+			posted = res
+			if hookCfg.enabled and (res.Victory == true or hookCfg.defeats) then
+				-- a bad field must never kill the watcher for every later match
+				local ok, embed = pcall(buildEmbed, res)
+				if ok then
+					task.spawn(function()
+						local sent, why = postHook(embed)
+						if not sent then warn("[AE-HOOK] post failed: " .. tostring(why)) end
+					end)
+				else
+					warn("[AE-HOOK] embed failed: " .. tostring(embed))
+				end
+			end
+		end
+		game:GetService("RunService").Heartbeat:Wait()
+	end
+end)
+
+TabWebhook:Paragraph({
+	Title = "Match summaries on Discord",
+	Desc = "Posts a summary of every match to a Discord channel: result, map, time, damage, rewards.",
+	Icon = "send",
+})
+TabWebhook:Input({
+	Title = "Webhook URL",
+	Desc = "Discord: Server Settings > Integrations > Webhooks > Copy URL.",
+	Value = hookCfg.url,
+	Placeholder = "https://discord.com/api/webhooks/...",
+	Callback = function(v)
+		v = (v or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		if v ~= "" and not validHookUrl(v) then
+			notify("Webhook", "That's not a Discord webhook URL.", 4, "alert-triangle")
+			return
+		end
+		hookCfg.url = v
+		saveHook()
+	end,
+})
+TabWebhook:Toggle({
+	Title = "Send summaries",
+	Value = hookCfg.enabled,
+	Callback = function(on) hookCfg.enabled = on; saveHook() end,
+})
+TabWebhook:Toggle({
+	Title = "Also send defeats",
+	Value = hookCfg.defeats,
+	Callback = function(on) hookCfg.defeats = on; saveHook() end,
+})
+TabWebhook:Section({ Title = "Message content" })
+for _, s in ipairs(HOOK_SECTIONS) do
+	TabWebhook:Toggle({
+		Title = s[2],
+		Value = hookCfg.show[s[1]],
+		Callback = function(on) hookCfg.show[s[1]] = on; saveHook() end,
+	})
+end
+TabWebhook:Button({
+	Title = "Send a test message",
+	Icon = "send",
+	Callback = function()
+		task.spawn(function()
+			local ok, why = postHook({
+				title = "Test", color = 0x5865F2,
+				description = "AE AutoPlay webhook is working.",
+				timestamp = DateTime.now():ToIsoDate(),
+			})
+			notify("Webhook", ok and "Test sent." or ("Failed: " .. tostring(why)), 4, ok and "send" or "x")
+		end)
+	end,
+})
+end
+
+----------------------------------------------------------------------
+-- Units tab (native auto play config)
+----------------------------------------------------------------------
+TabUnits:Paragraph({
+	Title = "How units are placed",
+	Icon = "info",
+	Desc = "The game's Auto Play places and upgrades your units (farm first, then DPS). "
+		.. "Set up your team, zones and auto-upgrade once in the game's settings; the script uses them.",
+})
+
+TabUnits:Button({
+	Title = "Open the game's Auto Play settings",
+	Desc = "Team, placement zones, auto-upgrade, ranges.",
+	Icon = "settings",
+	Callback = function() pcall(function() Actions.ToggleMenu("AutoPlaySettings") end) end,
+})
+
+do -- scoped: the main chunk is near Luau's 200-locals limit
+-- the player's own presets, "3. Name" (index first: names can repeat)
+local function presetValues()
+	local pd = pk(Dependencies.PlayerData)
+	local list = type(pd) == "table" and pd.AutoPlayData and pd.AutoPlayData.Presets or {}
+	local out, cur = {}, nil
+	for i = 1, 20 do
+		if type(list[i]) == "table" then
+			out[#out + 1] = ("%d. %s"):format(i, tostring(list[i].Name or ("Preset " .. i)))
+			if pd.AutoPlayData.SelectedPresetIndex == i then cur = out[#out] end
+		end
+	end
+	return out, cur
+end
+local presetDropdown
+local pv, pcur = presetValues()
+presetDropdown = TabUnits:Dropdown({
+	Title = "Active preset",
+	Values = pv,
+	Value = pcur,
+	Callback = function(v)
+		local idx = tonumber(v:match("^(%d+)%.")) or 1
+		pcall(function() Actions.SelectAutoPlayPreset(idx) end)
+		pcall(function() presetDropdown:Close() end)
+	end,
+})
+table.insert(STATE.refreshLists, function()
+	local v, cur = presetValues()
+	presetDropdown:Refresh(v)
+	if cur then presetDropdown:Select(cur) end
+end)
+
+-- Units tab settings (Aizen rule). No upgrade-priority rewriting: the player's presets are left as they are.
+local UNITS_FILE = "AE_AutoPlay_units.json"
+local unitsCfg = {}
+pcall(function()
+	if isfile(UNITS_FILE) then
+		for k, v in pairs(HttpService:JSONDecode(readfile(UNITS_FILE))) do unitsCfg[k] = v end
+	end
+end)
+-- Aizen passive (Everpresent Deception): while Aizen isn't on the map, the next non-farm unit placed is
+-- REPLACED by Aizen, unless it's a Soul (Bleach) unit: then Aizen is placed next to it for free.
+-- So until Aizen is down, only let the native auto play place farms and Soul units (not Aizen himself).
+local AIZEN_GATE_FILE = "AE_aizen_gate.json" -- slots we turned off: {preset, slots = {slot = original data}}
+if unitsCfg.aizenRule == nil then unitsCfg.aizenRule = true end
+local function isSoul(info)
+	local first = info and info.UpgradeInfo and info.UpgradeInfo[1]
+	for _, t in ipairs(first and first.Tags or {}) do
+		if t == "BleachCategory" then return true end
+	end
+	return false
+end
+local function aizenOnMap()
+	for _, u in ipairs(workspace:FindFirstChild("Units") and workspace.Units:GetChildren() or {}) do
+		if u.Name:match("^Aizen") then return true end
+	end
+	return false
+end
+local function restoreAizenGate()
+	if not isfile(AIZEN_GATE_FILE) then return end
+	local ok, g = pcall(function() return HttpService:JSONDecode(readfile(AIZEN_GATE_FILE)) end)
+	if ok and type(g) == "table" and type(g.slots) == "table" then
+		for slot, data in pairs(g.slots) do
+			local r = Nodes.AUTO_PLAY_SET_SLOT:Request(g.preset, tonumber(slot), data)
+			r:Timeout(5)
+			r:Wait()
+		end
+	end
+	pcall(delfile, AIZEN_GATE_FILE)
+end
+local function applyAizenGate()
+	local pd = pk(Dependencies.PlayerData)
+	local idx = pk(Shared.SelectedAutoPlayPreset) or 1
+	local preset = pd and pd.AutoPlayData and pd.AutoPlayData.Presets[idx]
+	if not (preset and preset.Slots and type(pd.HotbarData) == "table") then return end
+	local aizenSlot, soulCount, toGate = nil, 0, {}
+	for slot = 1, 6 do
+		local hb = pd.HotbarData
+		local id = hb["slot" .. slot] or hb[slot] or hb[tostring(slot)]
+		local u = id and pd.UnitData and pd.UnitData[id]
+		local info = u and UnitsInfo[u.Asset]
+		if info then
+			local ups = info.UpgradeInfo
+			local farm = ups and ups[#ups] and (ups[#ups].Farm or 0) > 0
+			if u.Asset:match("^Aizen") then
+				aizenSlot = slot
+				toGate[#toGate + 1] = slot
+			elseif isSoul(info) then
+				soulCount += 1
+			elseif not farm then
+				toGate[#toGate + 1] = slot
+			end
+		end
+	end
+	if not aizenSlot or soulCount == 0 then return end -- no Aizen, or no Soul unit to pair him with
+	local saved = { preset = idx, slots = {} }
+	for _, slot in ipairs(toGate) do
+		local s = preset.Slots[tostring(slot)] or preset.Slots[slot]
+		if s and s.Enabled ~= false then
+			saved.slots[tostring(slot)] = s
+			local data = table.clone(s)
+			data.Enabled = false
+			local r = Nodes.AUTO_PLAY_SET_SLOT:Request(idx, slot, data)
+			r:Timeout(5)
+			r:Wait()
+		end
+	end
+	if next(saved.slots) then
+		writefile(AIZEN_GATE_FILE, HttpService:JSONEncode(saved))
+		notify("Aizen", "Aizen not placed yet: placing a Soul unit first (Aizen comes free next to it).", 5, "sparkles")
+	end
+end
+task.spawn(function()
+	local gatedThisMatch, gatedAt = false, 0
+	while STATE.alive() do
+		pcall(function()
+			if not inGame() then
+				gatedThisMatch = false
+				restoreAizenGate() -- left over from a crash / previous match
+			elseif aizenOnMap() then
+				if isfile(AIZEN_GATE_FILE) then
+					restoreAizenGate()
+					notify("Aizen", "Aizen is placed: all units are active again.", 4, "check")
+				end
+				gatedThisMatch = true
+			elseif isfile(AIZEN_GATE_FILE) and os.clock() - gatedAt > 90 then
+				-- no Soul unit placed in time (too expensive?): don't starve the match
+				restoreAizenGate()
+				notify("Aizen", "No Soul unit placed in 90 s: back to normal placement.", 5, "alert-triangle")
+			elseif unitsCfg.aizenRule and not taskFarm.enabled and not gatedThisMatch and not isfile(AIZEN_GATE_FILE) then
+				gatedThisMatch, gatedAt = true, os.clock()
+				applyAizenGate()
+			end
+		end)
+		task.wait(1)
+	end
+end)
+
+TabUnits:Toggle({
+	Title = "Aizen rule: place a Soul unit first",
+	Desc = "Aizen's passive: until he's placed, the next unit is replaced by him, except a Soul (Bleach) unit: he's then placed free next to it. The script only lets farms + Soul units be placed until Aizen is on the map.",
+	Icon = "sparkles",
+	Value = unitsCfg.aizenRule == true,
+	Callback = function(on)
+		unitsCfg.aizenRule = on
+		pcall(function() writefile(UNITS_FILE, HttpService:JSONEncode(unitsCfg)) end)
+		if not on then task.spawn(pcall, restoreAizenGate) end
+	end,
+})
+
+TabUnits:Toggle({
+	Title = "Game's Auto Play (current match)",
+	Desc = "Turns the game's Auto Play on/off for this match.",
+	Value = autoplayOn(),
+	Callback = function(on) pcall(function() Actions.SetAutoPlayEnabled(on) end) end,
+})
+end
+
+
+----------------------------------------------------------------------
+-- Manual tab (handy, no loop needed)
+----------------------------------------------------------------------
+TabManual:Section({ Title = "Manual actions" })
+TabManual:Button({
+	Title = "Launch the chosen mode (once)",
+	Icon = "rocket",
+	Callback = function()
+		local qd = buildQueueData()
+		launchQueue(qd)
+		notify("Launch", ("%s / %s (%s)"):format(qd.Gamemode, qd.MapName, sel.Launch), 3, "rocket")
+	end,
+})
+TabManual:Button({
+	Title = "Replay the act",
+	Icon = "rotate-ccw",
+	Callback = function() pcall(function() Actions.GameRestart(true) end) end,
+})
+TabManual:Button({
+	Title = "Next act",
+	Icon = "chevron-right",
+	Callback = function() pcall(function() Actions.GameNext() end) end,
+})
+TabManual:Button({
+	Title = "Back to lobby (stops everything)",
+	Icon = "home",
+	Callback = function()
+		running = false
+		story.enabled = false -- a manual stop must not resume the Story on the next rejoin
+		saveLoop()
+		returnToLobby()
+	end,
+})
+
+----------------------------------------------------------------------
+-- Settings tab
+----------------------------------------------------------------------
+TabSettings:Keybind({
+	Title = "Menu key",
+	Desc = "Shows / hides the menu. Default: Page Down.",
+	Value = DEFAULT_TOGGLE_KEY,
+	Callback = function(key)
+		local kc = key
+		if type(key) == "string" then kc = Enum.KeyCode[key] end
+		if typeof(kc) == "EnumItem" then
+			pcall(function() Window:SetToggleKey(kc) end)
+			notify("Settings", "Menu key: " .. kc.Name, 3, LOGO)
+		end
+	end,
+})
+
+TabSettings:Toggle({
+	Title = "Turn on the game's Auto Play in matches",
+	Desc = "Turns on the game's Auto Play as soon as a match starts.",
+	Value = sel.AutoAutoPlay,
+	Callback = function(on) sel.AutoAutoPlay = on end,
+})
+
+TabSettings:Slider({
+	Title = "Notification size",
+	Value = { Min = 40, Max = 100, Default = math.floor(NOTIF_SCALE * 100) },
+	Step = 5,
+	Callback = function(v)
+		NOTIF_SCALE = v / 100
+		pcall(function()
+			local parent = (gethui and gethui()) or game:GetService("CoreGui")
+			local ngui = parent:FindFirstChild("WindUI/Notifications")
+			local cont = ngui and ngui:FindFirstChildWhichIsA("Frame")
+			local s = cont and cont:FindFirstChild("AE_NScale")
+			if s then s.Scale = NOTIF_SCALE end
+		end)
+	end,
+})
+
+TabSettings:Slider({
+	Title = "Menu size",
+	Value = { Min = 60, Max = 140, Default = 100 },
+	Step = 5,
+	Callback = function(v) pcall(function() Window:SetUIScale(v / 100) end) end,
+})
+
+TabSettings:Button({
+	Title = "Default window size",
+	Desc = "Back to the original size.",
+	Icon = "maximize",
+	Callback = function()
+		pcall(function() Window:SetSize(DEFAULT_SIZE) end)
+		pcall(function()
+			if delfile and isfile and isfile(SIZE_FILE) then delfile(SIZE_FILE) end
+		end)
+		notify("Settings", "Window size reset.", 3, LOGO)
+	end,
+})
+
+----------------------------------------------------------------------
+-- Task Farm tab
+----------------------------------------------------------------------
+do
+	local Tab = SecTask:Tab({ Title = "Tasks", Icon = "list-checks" })
+	local st = Tab:Paragraph({ Title = "Status", Desc = "…", Icon = "activity" })
+	local function refreshAll() for _, f in ipairs(STATE.refreshLists) do pcall(f) end end
+	Tab:Button({
+		Title = "Refresh teams & presets",
+		Desc = "Re-reads your teams and Auto Play presets (after creating or renaming one).",
+		Icon = "refresh-cw",
+		Callback = refreshAll,
+	})
+	task.spawn(function() -- once PlayerData has loaded
+		for _ = 1, 60 do
+			local pd = pk(Dependencies.PlayerData)
+			if type(pd) == "table" and pd.TeamData then break end
+			task.wait(1)
+		end
+		refreshAll()
+	end)
+	local function names(key)
+		local pd = pk(Dependencies.PlayerData)
+		local list = type(pd) == "table" and (key == "team" and pd.TeamData or pd.AutoPlayData and pd.AutoPlayData.Presets) or {}
+		local out = {}
+		for i = 1, 20 do if type(list[i]) == "table" and list[i].Name then out[#out + 1] = list[i].Name end end
+		for _, t in pairs(taskFarm.tasks) do if t[key] and not table.find(out, t[key]) then table.insert(out, t[key]) end end
+		return out
+	end
+	taskFarm.toggle = Tab:Toggle({
+		Title = "Start the Task Farm",
+		Desc = "Farms the main mode in a loop; at xx:00 back to the lobby, solo rift up to 2 wins, then back to the main farm.",
+		Icon = "power",
+		Value = taskFarm.enabled,
+		Callback = function(on)
+			if on == taskFarm.enabled then return end
+			taskFarm.enabled = on
+			taskFarm.loadedTeam = nil -- reload the team on the first lobby visit
+			if on then story.enabled = false end
+			running = on
+			if not on then taskFarm.setExpUpgrade(false) end
+			taskFarm.save()
+			saveLoop()
+			notify("Task Farm", on and "Started." or "Stopped.", 3, on and "play" or "pause")
+		end,
+	})
+	Tab:Section({ Title = "Main farm" })
+	local mainDd
+	mainDd = Tab:Dropdown({
+		Title = "Main farm",
+		Values = { "Halloween", "Expedition" },
+		Value = taskFarm.main,
+		Callback = function(v) taskFarm.main = v taskFarm.save() pcall(function() mainDd:Close() end) end,
+	})
+	for _, name in ipairs({ "Halloween", "Expedition", "Rift" }) do
+		if name == "Halloween" then Tab:Section({ Title = "Halloween" }) end
+		if name == "Expedition" then
+			Tab:Section({ Title = "Expedition (Payload Defense)" })
+			Tab:Paragraph({ Title = "How it plays", Desc = "Places farm then units 1-5 on the payload, re-places them after each move, always Continue (never Extract), random cards. Auto-Upgrade Placed Units is on only during Expedition.", Icon = "info" })
+			local MAPS = { "SchoolGroundsExpedition", "FlowerForestExpedition", "DressrosaExpedition", "WestCityExpedition" }
+			local mapDd, diffDd
+			mapDd = Tab:Dropdown({
+				Title = "Map",
+				Values = MAPS,
+				Value = taskFarm.tasks.Expedition.map,
+				Callback = function(v) taskFarm.tasks.Expedition.map = v taskFarm.save() pcall(function() mapDd:Close() end) end,
+			})
+			diffDd = Tab:Dropdown({
+				Title = "Difficulty",
+				Values = { "1", "2", "3" },
+				Value = tostring(taskFarm.tasks.Expedition.diff),
+				Callback = function(v) taskFarm.tasks.Expedition.diff = tonumber(v) taskFarm.save() pcall(function() diffDd:Close() end) end,
+			})
+		end
+		if name == "Rift" then
+			Tab:Section({ Title = "Rift (xx:00 → xx:15, solo, 2 wins max)" })
+			Tab:Toggle({
+				Title = "Do the rift",
+				Value = taskFarm.rift,
+				Callback = function(on) taskFarm.rift = on taskFarm.save() end,
+			})
+		end
+		for _, key in ipairs(name == "Expedition" and { "team" } or { "team", "preset" }) do
+			local dd
+						table.insert(STATE.refreshLists, function()
+				dd:Refresh(names(key))
+				if taskFarm.tasks[name][key] then dd:Select(taskFarm.tasks[name][key]) end
+			end)
+			dd = Tab:Dropdown({
+				Title = key == "team" and "Team" or "Preset Auto Play",
+				Values = names(key),
+				Value = taskFarm.tasks[name][key],
+				Callback = function(v)
+					taskFarm.tasks[name][key] = v
+					taskFarm.loadedTeam = nil
+					taskFarm.save()
+					pcall(function() dd:Close() end)
+				end,
+			})
+		end
+		if name == "Halloween" then
+			Tab:Toggle({
+				Title = "Auto-forge: Final Boss 1st, SPA Boost 2nd",
+				Value = taskFarm.forge,
+				Callback = function(on) taskFarm.forge = on taskFarm.save() end,
+			})
+		end
+	end
+	task.spawn(function()
+		while STATE.alive() do
+			pcall(function()
+				local t = workspace:GetServerTimeNow() % 3600
+				st:SetDesc(("Task Farm: %s  •  task: %s\nRift: %s  •  wins left this hour: %d  •  %s"):format(
+					taskFarm.enabled and "ON" or "OFF", taskFarm.current or "-",
+					taskFarm.rift and "ON" or "OFF", taskFarm.riftLeft(),
+					t < 900 and ("open for %d more min"):format(math.ceil((900 - t) / 60)) or ("opens in %d min"):format(math.ceil((3600 - t) / 60))))
+			end)
+			task.wait(2)
+		end
+	end)
+end
+
+----------------------------------------------------------------------
+-- Accueil tab: everything at a glance + one big stop button
+----------------------------------------------------------------------
+local function onOff(b) return b and "ON" or "OFF" end
+local summaryPara = TabHome:Paragraph({ Title = "Summary", Desc = "…", Icon = "list" })
+TabHome:Section({ Title = "Control" })
+TabHome:Button({
+	Title = "Stop everything",
+	Desc = "Stops the loop, the Story, challenges and the Task Farm. Nothing resumes on the next rejoin.",
+	Icon = "octagon-x",
+	Callback = function()
+		running, chOnly = false, false
+		story.enabled = false
+		chCfg.enabled = false -- else the Challenges toggle restarts the loop on the next rejoin
+		saveChallenge()
+		pcall(function() chToggle:Set(false) end)
+		eclCfg.enabled = false
+		saveEclipse()
+		pcall(function() eclToggle:Set(false) end)
+		raidCfg.act4, raidCfg.fragFarm, raidCfg.farm = false, false, false
+		saveRaid()
+		pcall(function() raidToggle:Set(false) end)
+		pcall(function() farmToggle:Set(false) end)
+		pcall(function() fragToggle:Set(false) end)
+		taskFarm.enabled = false
+		taskFarm.save()
+		pcall(function() taskFarm.toggle:Set(false) end)
+		saveLoop()
+		setStatus("Everything stopped.")
+		notify("Auto Play", "Everything stopped.", 3, "pause")
+	end,
+})
+TabHome:Paragraph({
+	Title = "Tip",
+	Desc = "Page Down hides / shows the menu. To start: Story tab, Task Farm, or Other mode for other modes.",
+	Icon = "keyboard",
+})
+task.spawn(function()
+	while STATE.alive() do
+		pcall(function()
+			local lines = { "Loop: " .. onOff(running), ("Task Farm: %s (%s)"):format(onOff(taskFarm.enabled), taskFarm.current or "-") }
+			local cur = story.enabled and STORY_SEQ[story.idx or 0]
+			if cur then
+				lines[#lines + 1] = ("Story: ch.%d %s, act %d  (%d / %d)  •  losses %d/%d"):format(
+					cur.ch, cur.map, cur.act, story.idx, story.endIdx or 0, story.fails or 0, STORY_MAX_FAILS)
+			else
+				lines[#lines + 1] = "Story: " .. (story.stuck and "stuck (team too weak)" or "OFF")
+			end
+			local skipped = 0
+			for _, n in pairs(chCfg.fails or {}) do if n >= CHALLENGE_MAX_FAILS then skipped += 1 end end
+			lines[#lines + 1] = ("Challenges: %s  •  skipped: %d"):format(onOff(chCfg.enabled), skipped)
+			lines[#lines + 1] = ("Eclipse: %s  •  souls %d / %d"):format(onOff(eclCfg.enabled), eclipseSouls(), eclCfg.target)
+			lines[#lines + 1] = ("Raid farm: %s (%s)  •  Act 4: %s  •  fragment farm: %s  •  fragments %d"):format(onOff(raidCfg.farm),
+				raidCfg.farmAct == 0 and "rotation" or ("Act %d"):format(raidCfg.farmAct), onOff(raidCfg.act4), onOff(raidCfg.fragFarm), fragments())
+			lines[#lines + 1] = ("Summon: %s  •  Discord: %s"):format(onOff(summonCfg.enabled), onOff(hookCfg.enabled and hookCfg.url ~= ""))
+			summaryPara:SetDesc(table.concat(lines, "\n"))
+		end)
+		task.wait(2)
+	end
+end)
+
+pcall(function() TabHome:Select() end)
+notify("Anime Expedition Auto Play", "Menu loaded (Page Down to hide it).", 4, "rbxassetid://108022212299291")
+setStatus(running and "Loop resumed after the rejoin." or "Idle.")
