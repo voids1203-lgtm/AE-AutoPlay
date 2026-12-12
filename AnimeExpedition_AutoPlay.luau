@@ -3517,8 +3517,7 @@ end)
 		end)
 	end)
 	-- no auto answer to the "Skip & Fight Boss?" vote: our Continue (Response true) broke the run (2026-12-11)
-	-- team for Boss Rush: loaded in the lobby (the game can't change teams in a match)
-	local teamLoaded = false -- once per lobby visit (every visit is a new client)
+	-- team for Boss Rush: loaded when picked, in the lobby (the game can't change teams in a match)
 	local function teamList()
 		local pd = pk(Dependencies.PlayerData)
 		local out = {}
@@ -3531,7 +3530,6 @@ end)
 		for _, e in ipairs(taskFarm.entries(pd.TeamData, "Team")) do
 			if e.label == mac.team or (e.unnamed and mac.team:match("^Team (%d+)") == tostring(e.i)) then
 				pcall(function() Actions.LoadUnitTeam(e.i, true) end)
-				teamLoaded = true
 				notify("Boss Rush", ("Team '%s' loaded."):format(mac.team), 4, "users")
 				return
 			end
@@ -3553,8 +3551,8 @@ end)
 				-- player's rule: "Auto-Upgrade Placed Units" on during Boss Rush, off back in the lobby (as Expedition)
 				if not inGame() then
 					taskFarm.setExpUpgrade(false)
-					-- the Task Farm loads its own teams: never swap them behind its back
-					if gateOn and not teamLoaded and not taskFarm.enabled then loadTeam() end
+					-- no team auto-load here: it swapped the player's team to Boss Rush at every lobby visit
+					-- (2026-12-12). The team loads when picked below; the Task Farm loads its own.
 					return
 				end
 				if gateOn and curGamemode() == "BossRush" then taskFarm.setExpUpgrade(true) end
