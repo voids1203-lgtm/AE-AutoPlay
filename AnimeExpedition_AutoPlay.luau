@@ -267,12 +267,41 @@ local function loadSavedSize()
 	return nil
 end
 
+-- Look of the Potassium executor (Gruvbox Dark, yellow accent)
+local function hex(h) return Color3.fromHex(h) end
+WindUI:AddTheme({
+	Name = "Potassium",
+	Accent = hex("#232526"), Dialog = hex("#232526"), Background = hex("#1d2021"),
+	Outline = hex("#3c3836"), Text = hex("#ebdbb2"), Placeholder = hex("#928374"),
+	Button = hex("#3c3836"), Icon = hex("#a89984"),
+	Primary = hex("#fabd2f"), Toggle = hex("#fabd2f"), Slider = hex("#fabd2f"), Checkbox = hex("#fabd2f"),
+	SliderIcon = hex("#a89984"),
+	PanelBackground = hex("#282828"), PanelBackgroundTransparency = 0,
+	LabelBackground = hex("#000000"), LabelBackgroundTransparency = 0.83,
+	ElementBackground = hex("#2b2a29"), ElementBackgroundTransparency = 0,
+	SectionBoxBorder = hex("#3c3836"), SectionBoxBorderTransparency = 0,
+	SectionBoxBackground = hex("#232526"), SectionBoxBackgroundTransparency = 0,
+})
+-- Segoe UI (Potassium's font) when its files are in workspace/AE_font; otherwise WindUI's Inter
+pcall(function()
+	local dir = "AE_font"
+	if not (getcustomasset and isfile and isfile(dir .. "/segoeui.ttf")) then return end
+	local faces = {}
+	for _, f in ipairs({ { "segoeui.ttf", 400, "Regular" }, { "segoeui.ttf", 500, "Medium" }, { "seguisb.ttf", 600, "SemiBold" }, { "segoeuib.ttf", 700, "Bold" } }) do
+		if isfile(dir .. "/" .. f[1]) then
+			faces[#faces + 1] = { name = f[3], weight = f[2], style = "normal", assetId = getcustomasset(dir .. "/" .. f[1]) }
+		end
+	end
+	writefile(dir .. "/segoeui.json", game:GetService("HttpService"):JSONEncode({ name = "SegoeUI", faces = faces }))
+	WindUI:SetFont(getcustomasset(dir .. "/segoeui.json"))
+end)
+
 local Window = WindUI:CreateWindow({
 	Title = "Anime Expedition",
 	Author = "Auto Play",
 	Icon = LOGO,
 	Size = loadSavedSize() or DEFAULT_SIZE,
-	Theme = "Dark",
+	Theme = "Potassium",
 	SideBarWidth = 160,
 	ToggleKey = DEFAULT_TOGGLE_KEY, -- Page Down toggles the menu
 	OpenButton = { -- floating logo shown when the menu is hidden; click reopens
