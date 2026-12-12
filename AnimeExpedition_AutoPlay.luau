@@ -890,6 +890,8 @@ local taskFarm = {
 		Rift = {},
 		-- no preset: the script places the units itself
 		Expedition = { map = "SchoolGroundsExpedition", diff = 3 },
+		-- Boss Rush: team here; gates, cards, abilities and the macro come from Tools > Macro
+		BossRush = {},
 	},
 	riftHour = 0, riftWins = 0, riftLosses = 0, -- this hour; the game allows 2 WINS/hour, a defeat costs nothing
 }
@@ -913,7 +915,7 @@ do
 	end)
 	function taskFarm.save()
 		local snap = {}
-		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg" }) do snap[k] = taskFarm[k] end
+		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg", "riftSkipHour", "rotate", "rotation" }) do snap[k] = taskFarm[k] end
 		pcall(function() writefile(FILE, HttpService:JSONEncode(snap)) end)
 	end
 	local function now() return workspace:GetServerTimeNow() end
@@ -928,6 +930,25 @@ do
 	-- rift worth going to (clock based: portals only exist in the lobby)
 	function taskFarm.riftDue()
 		return taskFarm.rift and now() % 3600 < RIFT_LAST_ENTRY and taskFarm.riftLeft() > 0
+			and taskFarm.riftSkipHour ~= hourStart() -- no portal found in the lobby this hour: don't bounce back
+	end
+	-- "Alternate": one main farm per hour, in list order (Halloween -> rift -> Boss Rush -> rift -> ...)
+	function taskFarm.mainNow()
+		local list = taskFarm.rotate and type(taskFarm.rotation) == "table" and taskFarm.rotation or {}
+		if #list == 0 then return taskFarm.main end
+		return list[math.floor(now() / 3600) % #list + 1]
+	end
+	local FARM_OF = { SoulFurnace = "Halloween", Expedition = "Expedition", BossRush = "BossRush" }
+	-- in a main farm that is not this hour's one (rotation): go back to the lobby, which starts the right one
+	function taskFarm.wrongFarm(gm)
+		return FARM_OF[gm] ~= nil and FARM_OF[gm] ~= taskFarm.mainNow()
+	end
+	do -- self-check: a 2-farm rotation alternates every hour
+		local saved = { taskFarm.rotate, taskFarm.rotation }
+		taskFarm.rotate, taskFarm.rotation = true, { "Halloween", "BossRush" }
+		local a = taskFarm.mainNow()
+		assert(a == "Halloween" or a == "BossRush", "rotation self-check")
+		taskFarm.rotate, taskFarm.rotation = saved[1], saved[2]
 	end
 	-- teams/presets of the player: TeamData has STRING keys ("1"), presets number keys; a never-renamed
 	-- entry has no Name (only DefaultName) -> label it so every player's list is complete
@@ -1071,6 +1092,13 @@ do
 		local ms = pk(Dependencies.MapState)
 		local gm = curGamemode() or (type(ms) == "table" and ms.Parameters and ms.Parameters.Gamemode)
 		if not gm then return end -- still loading
+		if taskFarm.wrongFarm(gm) and getResult() == nil then
+			setStatus(("Task Farm: %s's hour is over → %s"):format(FARM_OF[gm], taskFarm.mainNow()))
+			saveLoop()
+			returnToLobby()
+			waitFor(function() return not inGame() end, 15)
+			return true
+		end
 		if gm == "Expedition" then
 			-- the rift comes first (2 wins/hour), as for Halloween
 			if taskFarm.riftDue() and getResult() == nil then
@@ -1084,8 +1112,22 @@ do
 			expeditionTick()
 			return
 		end
+		if gm == "BossRush" then
+			if taskFarm.riftDue() and getResult() == nil then
+				setStatus("Task Farm: the rift is open → back to lobby")
+				saveLoop()
+				returnToLobby()
+				waitFor(function() return not inGame() end, 15)
+				return true
+			end
+			useTask("BossRush")
+			setExpUpgrade(true) -- player's rule, as in Expedition
+			if autoplayOn() then pcall(function() Actions.SetAutoPlayEnabled(false) end) end -- the macro places
+			if taskFarm.bossRushOn then taskFarm.bossRushOn() end
+			return
+		end
 		setExpUpgrade(false)
-		useTask(gm == "Rift" and "Rift" or taskFarm.main)
+		useTask(gm == "Rift" and "Rift" or FARM_OF[gm] or taskFarm.mainNow())
 		if not autoplayOn() then pcall(function() Actions.SetAutoPlayEnabled(true) end) end
 		local ready = autoplayOn() and (gm ~= "SoulFurnace" or ensureForge())
 		-- not in a rift: a restart there used up one of the 2 hourly entries (12:00: Count 2 after 1 win)
@@ -1125,8 +1167,8 @@ do
 			setStatus(("Task Farm: rift %s (wins %d/%d, losses %d) → %s"):format(res.Victory and "won" or "lost",
 				taskFarm.riftWins, RIFT_WINS, taskFarm.riftLosses, leave and "lobby" or "replaying"))
 		else
-			leave = taskFarm.riftDue()
-			setStatus(("Task Farm: %s done → %s"):format(taskFarm.main, leave and "lobby (rift)" or "replaying"))
+			leave = taskFarm.riftDue() or taskFarm.wrongFarm(res.Gamemode)
+			setStatus(("Task Farm: %s done → %s"):format(FARM_OF[res.Gamemode] or res.Gamemode, leave and "lobby" or "replaying"))
 		end
 		if leave or res.RestartDisabled then
 			returnToLobby()
@@ -1183,10 +1225,15 @@ do
 				task.wait(2)
 				return
 			end
-			-- no portal open after the first minute (closed / not this server): back to the main farm
+			-- no portal open after the first minute (closed / not this server): back to the main farm,
+			-- and remember it for this hour, else the main farm leaves for the rift again (endless loop 2026-12-11)
+			taskFarm.riftSkipHour = hourStart()
+			taskFarm.save()
+			setStatus("Task Farm: no rift portal this hour → main farm")
 		end
-		useTask(taskFarm.main)
-		if taskFarm.main == "Halloween" then
+		local main = taskFarm.mainNow()
+		useTask(main)
+		if main == "Halloween" then
 			if os.clock() - claimedAt > 300 then
 				claimedAt = os.clock()
 				pcall(function() Actions.ClaimQuestCategories(HalloweenEvent.QuestCategories) end)
@@ -1199,7 +1246,16 @@ do
 			task.wait(0.15)
 			pcall(function() Actions.PartyStartGame(qd) end)
 			waitFor(function() return inGame() or queued() end, 20)
-		elseif taskFarm.main == "Expedition" then
+		elseif main == "BossRush" then
+			setStatus("Task Farm: launching Boss Rush…")
+			local qd = { Gamemode = "BossRush", MapName = "BeniBossRush", GateIndex = 1 }
+			pcall(function() Actions.CancelMatchmaking() end)
+			pcall(function() Actions.SetQueueData(qd) end)
+			pcall(function() Actions.PartySetQueueData(qd) end)
+			task.wait(0.15)
+			pcall(function() Actions.PartyStartGame(qd) end)
+			waitFor(function() return inGame() or queued() end, 20)
+		elseif main == "Expedition" then
 			local t = taskFarm.tasks.Expedition
 			setStatus("Task Farm: launching Expedition…")
 			local qd = { Gamemode = "Expedition", MapName = t.map, DifficultyLevel = t.diff }
@@ -2682,6 +2738,37 @@ TabSettings:Toggle({
 	Callback = function(on) sel.AutoAutoPlay = on end,
 })
 
+-- Anti-AFK: the game sends idle players to the AFK chamber, Roblox kicks after 20 min idle.
+-- shortcut: on by default and not saved (turning it off lasts until the next rejoin)
+local antiAfk = true
+pcall(function()
+	local VU = game:GetService("VirtualUser")
+	LP.Idled:Connect(function()
+		if antiAfk then pcall(function() VU:CaptureController() VU:ClickButton2(Vector2.new()) end) end
+	end)
+end)
+task.spawn(function()
+	while task.wait(300) do
+		if antiAfk then
+			pcall(function()
+				local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+				if hum then hum.Jump = true end
+				local VIM = game:GetService("VirtualInputManager")
+				VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+				task.wait(0.1)
+				VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+			end)
+			pcall(function() local VU = game:GetService("VirtualUser") VU:CaptureController() VU:ClickButton2(Vector2.new()) end)
+		end
+	end
+end)
+TabSettings:Toggle({
+	Title = "Anti-AFK",
+	Desc = "Jumps every 5 min so the game doesn't send you to the AFK chamber.",
+	Value = true,
+	Callback = function(on) antiAfk = on end,
+})
+
 TabSettings:Slider({
 	Title = "Notification size",
 	Value = { Min = 40, Max = 100, Default = math.floor(NOTIF_SCALE * 100) },
@@ -2770,12 +2857,37 @@ do
 	local mainDd
 	mainDd = Tab:Dropdown({
 		Title = "Main farm",
-		Values = { "Halloween", "Expedition" },
+		Values = { "Halloween", "Expedition", "BossRush" },
 		Value = taskFarm.main,
 		Callback = function(v) taskFarm.main = v taskFarm.save() pcall(function() mainDd:Close() end) end,
 	})
-	for _, name in ipairs({ "Halloween", "Expedition", "Rift" }) do
+	Tab:Toggle({
+		Title = "Alternate main farms every hour",
+		Desc = "One farm per hour in the order chosen below, the rift in between (e.g. Halloween → rift → Boss Rush → rift → …). Off: always the main farm above.",
+		Value = taskFarm.rotate == true,
+		Callback = function(on) taskFarm.rotate = on taskFarm.save() end,
+	})
+	local rotDd
+	rotDd = Tab:Dropdown({
+		Title = "Farms to alternate (in order)",
+		Values = { "Halloween", "BossRush", "Expedition" },
+		Value = type(taskFarm.rotation) == "table" and taskFarm.rotation or {},
+		Multi = true,
+		AllowNone = true,
+		Callback = function(v)
+			local list = {}
+			for _, x in ipairs(type(v) == "table" and v or {}) do list[#list + 1] = x end
+			taskFarm.rotation = list
+			taskFarm.save()
+		end,
+	})
+	for _, name in ipairs({ "Halloween", "Expedition", "BossRush", "Rift" }) do
 		if name == "Halloween" then Tab:Section({ Title = "Halloween" }) end
+		if name == "BossRush" then
+			Tab:Section({ Title = "Boss Rush" })
+			Tab:Paragraph({ Title = "How it plays", Icon = "info",
+				Desc = "Plays the macro chosen in Tools > Macro (record one first), enters the gates, picks Dark cards, uses abilities on the boss, restarts a stuck run. Auto-Upgrade Placed Units is on only during Boss Rush." })
+		end
 		if name == "Expedition" then
 			Tab:Section({ Title = "Expedition (Payload Defense)" })
 			Tab:Paragraph({ Title = "How it plays", Desc = "Places farm then units 1-5 on the payload, re-places them after each move, always Continue (never Extract), random cards. Auto-Upgrade Placed Units is on only during Expedition.", Icon = "info" })
@@ -2802,7 +2914,7 @@ do
 				Callback = function(on) taskFarm.rift = on taskFarm.save() end,
 			})
 		end
-		for _, key in ipairs(name == "Expedition" and { "team" } or { "team", "preset" }) do
+		for _, key in ipairs((name == "Expedition" or name == "BossRush") and { "team" } or { "team", "preset" }) do
 			local dd
 						table.insert(STATE.refreshLists, function()
 				dd:Refresh(names(key))
@@ -2902,6 +3014,554 @@ task.spawn(function()
 		task.wait(2)
 	end
 end)
+
+----------------------------------------------------------------------
+-- Macro: record a match played by hand (unit actions + prompts such as Boss Rush gates), replay it.
+-- Timing = seconds since the match start, or since the last prompt (gate entered): a gate's waves
+-- start when you enter it. Placements are retried until the unit appears (yen), other unit actions
+-- until yen drops. Unit ids differ between runs: an id argument is stored as "n-th unit placed".
+----------------------------------------------------------------------
+;(function() -- own function: the main chunk is at Luau's 200-registers limit
+	local TabMacro = SecTools:Tab({ Title = "Macro", Icon = "disc" })
+	local DIR = "AE_Macros"
+	pcall(function() if not isfolder(DIR) then makefolder(DIR) end end)
+	local SKIP = { CollectPickup = true, Response = true, Reroll = true }
+	local mac = { rec = false, play = false, name = "boss rush", sel = nil, events = nil, gates = false }
+	-- toggles are turned on in the lobby, then the client rejoins into the match: keep them in a file
+	local CFG = "AE_AutoPlay_macro.json"
+	pcall(function()
+		if isfile(CFG) then
+			for k, v in pairs(HttpService:JSONDecode(readfile(CFG))) do mac[k] = v end
+		end
+	end)
+	local function saveCfg()
+		pcall(function() writefile(CFG, HttpService:JSONEncode({ rec = mac.rec, play = mac.play, name = mac.name, sel = mac.sel, gates = mac.gates, team = mac.team })) end)
+	end
+	local st -- status paragraph
+	local function setSt(t) pcall(function() st:SetDesc(t) end) end
+	local function gpRep()
+		local ok, r = pcall(function() return Nodes.GET_GAME_PLAYER_REPLICA:InvokeSelf() end)
+		return ok and r or nil
+	end
+	local function yen() local r = inGame() and gpRep() return r and r.Data and tonumber(r.Data.Yen) or 0 end
+	-- player's choice: walk to a gate instead of teleporting (path from PathfindingService, straight line if none)
+	local walkTo
+	function walkTo(target, within, timeout, stuck0, keep) -- keep(): false = stop walking (target no longer wanted)
+		local char = LP.Character
+		local hum, hrp = char and char:FindFirstChildOfClass("Humanoid"), char and char:FindFirstChild("HumanoidRootPart")
+		if not (hum and hrp) then return false end
+		local points = { target }
+		pcall(function()
+			-- radius 2 hugged the walls and the 3-stud corner cut walked into a house (23:58): wider margin,
+			-- dense waypoints, followed closely; narrow passages fall back to the old radius
+			local PFS = game:GetService("PathfindingService")
+			for _, radius in ipairs({ 3.5, 2 }) do
+				local path = PFS:CreatePath({ AgentRadius = radius, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 3 })
+				path:ComputeAsync(hrp.Position, target)
+				if path.Status == Enum.PathStatus.Success then
+					points = {}
+					for _, w in ipairs(path:GetWaypoints()) do points[#points + 1] = w.Position end
+					break
+				end
+			end
+		end)
+		local t0, stuck = os.clock(), stuck0 or 0
+		local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+		local best, bestAt = (flat(hrp.Position) - flat(target)).Magnitude, os.clock()
+		for _, pt in ipairs(points) do
+			while (Vector3.new(pt.X, hrp.Position.Y, pt.Z) - hrp.Position).Magnitude > 1.5 do
+				if (hrp.Position - target).Magnitude <= within then return true end
+				if os.clock() - t0 > (timeout or 45) or not hum.Parent then return false end
+				if keep and not keep() then hum:MoveTo(hrp.Position) return false end
+				hum:MoveTo(pt) -- re-issued: MoveTo gives up by itself after 8 s
+				task.wait(0.25)
+				-- props can trap the character (bottom-left gate). Against a wall it still slides, so judge by
+				-- getting closer to the target: no 2 studs gained in 2 s = stuck -> jump + fresh path;
+				-- 2nd time, step right next to the target so the run isn't lost
+				local d = (flat(hrp.Position) - flat(target)).Magnitude
+				if d < best - 2 then
+					best, bestAt = d, os.clock()
+				elseif os.clock() - bestAt > 2 then
+					stuck += 1
+					if stuck >= 2 then
+						hrp.CFrame = CFrame.new(target + Vector3.new(0, 3, 3))
+						task.wait(0.4)
+						return (hrp.Position - target).Magnitude <= within + 4
+					end
+					hum.Jump = true
+					task.wait(0.4)
+					return walkTo(target, within, math.max((timeout or 45) - (os.clock() - t0), 5), stuck, keep)
+				end
+			end
+		end
+		return (hrp.Position - target).Magnitude <= within
+	end
+	-- Unit actions (upgrade, ability...) name a game unit ID ("347") that changes every run.
+	-- Dependencies.GameUnits holds each placed unit's ID + UnitID (the inventory unit, stable):
+	-- store "the n-th of my placed units with this UnitID" (n: farms can be placed several times)
+	-- GameUnits: { [model] = Fusion state of the unit's data } -> peek each entry
+	local function gameUnits()
+		local out = {}
+		for _, s in pairs(pk(Dependencies.GameUnits) or {}) do
+			local ok, g = pcall(pk, s)
+			if ok and type(g) == "table" and g.ID then out[#out + 1] = g end
+		end
+		return out
+	end
+	mac.gameUnits = gameUnits
+	local function myUnits(unitID)
+		local out = {}
+		for _, g in ipairs(gameUnits()) do
+			if g.Owner == LP and g.UnitID == unitID then out[#out + 1] = tostring(g.ID) end
+		end
+		table.sort(out, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+		return out
+	end
+	local function unitRef(v)
+		for _, g in ipairs(gameUnits()) do
+			if tostring(g.ID) == v and g.UnitID then
+				return { uref = g.UnitID, nth = table.find(myUnits(g.UnitID), v) or 1 }
+			end
+		end
+	end
+	local function unitId(r)
+		local ids = myUnits(r.uref)
+		return ids[r.nth] or ids[#ids]
+	end
+	local function enc(v)
+		local t = typeof(v)
+		if t == "CFrame" then return { cf = { v:GetComponents() } } end
+		if t == "Vector3" then return { v3 = { v.X, v.Y, v.Z } } end
+		if t == "string" then return unitRef(v) or v end
+		if t == "number" or t == "boolean" then return v end
+		if t == "table" then local o = {} for k, x in pairs(v) do o[k] = enc(x) end return o end
+		return nil
+	end
+	local function dec(v)
+		if type(v) ~= "table" then return v end
+		if v.cf then return CFrame.new(table.unpack(v.cf)) end
+		if v.v3 then return Vector3.new(table.unpack(v.v3)) end
+		if v.uref then return unitId(v) end
+		local o = {} for k, x in pairs(v) do o[k] = dec(x) end return o
+	end
+	do -- self-check
+		local c = dec(enc(CFrame.new(1, 2, 3)))
+		assert(typeof(c) == "CFrame" and c.Position == Vector3.new(1, 2, 3), "macro cframe self-check")
+	end
+	local segStart = 0 -- clock at match start / last prompt
+	local recRep
+	local function addEvent(e)
+		e.t = math.floor((os.clock() - segStart) * 10) / 10
+		mac.events[#mac.events + 1] = e
+		setSt(("Recording: %d actions  •  last: %s"):format(#mac.events, e.a or e.kind))
+	end
+	-- every replica FireServer: the game's call goes through FIRST, we only note it
+	local orig = rawget(ReplicaClient, "FireServer")
+	if type(orig) == "function" then
+		rawset(ReplicaClient, "FireServer", function(self, action, ...)
+			if mac.rec and mac.events and type(self) == "table" and not SKIP[action] then
+				local packed = table.pack(...)
+				task.spawn(function() pcall(function()
+					-- the GamePlayer replica of NOW: a match restart creates a new one (a cached one missed
+					-- every action after the restart, 23:30). Looked up here, after the game's call went out.
+					local cur = gpRep()
+					if not (cur and (self == cur or (self.Id ~= nil and self.Id == cur.Id))) then return end
+					local args = {}
+					for i = 1, packed.n do args[i] = enc(packed[i]) end
+					addEvent({ kind = "fire", a = tostring(action), args = args, n = packed.n })
+				end) end)
+			end
+			return orig(self, action, ...)
+		end)
+		STATE.onCleanup(function() rawset(ReplicaClient, "FireServer", orig) end)
+	end
+	STATE.connect(game:GetService("ProximityPromptService").PromptTriggered, function(pp, plr)
+		if not (mac.rec and mac.events and plr == LP) then return end
+		local ok, pos = pcall(function() return pp.Parent:GetPivot().Position end)
+		if not ok then ok, pos = pcall(function() return pp.Parent.Position end) end
+		addEvent({ kind = "prompt", pos = ok and { pos.X, pos.Y, pos.Z } or nil, text = pp.ObjectText })
+		segStart = os.clock() -- the gate's own waves start now
+	end)
+	local function path(name) return DIR .. "/" .. name:gsub("[^%w%s_%-]", "") .. ".json" end
+	local function list()
+		local out = {}
+		pcall(function()
+			for _, f in ipairs(listfiles(DIR)) do
+				local n = f:match("([^/\\]+)%.json$")
+				if n then out[#out + 1] = n end
+			end
+		end)
+		table.sort(out)
+		return out
+	end
+	local function save()
+		pcall(function() writefile(path(mac.name), HttpService:JSONEncode({ events = mac.events })) end)
+	end
+	-- a run starts at wave <= 1 in a match; it ends on a result (win or loss)
+	local function runStarted()
+		if not inGame() then return false end
+		local ok, d = pcall(function() return Nodes.GET_GAME_REPLICA:InvokeSelf().Data end)
+		-- GameTime too: a gate's waves also restart at 1
+		return ok and type(d) == "table" and (tonumber(d.Wave) or 99) <= 1 and (tonumber(d.GameTime) or 0) < 15 and getResult() == nil
+	end
+	local recToggle, playToggle, macroDd
+	-- recorder: waits for a run start, records until the result. The result can last < 0.1 s
+	-- (checked every frame), and AutoRetry can restart the run with none: GameTime falling back also ends it
+	local lastGT, gtAt = 0, 0
+	local function runEnded()
+		if getResult() ~= nil then return true end
+		if os.clock() - gtAt < 1 then return false end
+		gtAt = os.clock()
+		local ok, d = pcall(function() return Nodes.GET_GAME_REPLICA:InvokeSelf().Data end)
+		local gt = ok and type(d) == "table" and tonumber(d.GameTime) or lastGT
+		local ended = lastGT > 30 and gt < 5
+		lastGT = gt
+		return ended or not inGame()
+	end
+	task.spawn(function()
+		while STATE.alive() do
+			if mac.rec and not mac.events and runStarted() then
+				lastGT = 0
+				mac.events, recRep, segStart = {}, gpRep(), os.clock()
+				setSt("Recording: play the match by hand…")
+				notify("Macro", "Recording started.", 4, "disc")
+			elseif mac.rec and mac.events and runEnded() then
+				save()
+				notify("Macro", ("Saved '%s' (%d actions)."):format(mac.name, #mac.events), 5, "save")
+				setSt(("Saved '%s': %d actions."):format(mac.name, #mac.events))
+				mac.rec, mac.events = false, nil
+				saveCfg()
+				pcall(function() recToggle:Set(false) end)
+				pcall(function() macroDd:Refresh(list()) end)
+			end
+			if mac.rec and mac.events then game:GetService("RunService").Heartbeat:Wait() else task.wait(0.3) end
+		end
+	end)
+	-- player: one pass of the macro per run, then waits for the next run
+	local function playEvent(e, rep)
+		if e.kind == "prompt" then
+			segStart = os.clock()
+			if mac.gates then return end -- "Auto-enter gates" walks into them itself
+			-- a gate is entered from the main map: wait until the previous gate sends us back
+			local t0 = os.clock()
+			while mac.play and getResult() == nil and os.clock() - t0 < 180 do
+				local map, hrp = workspace:FindFirstChild("Map"), LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+				local sp = map and map:FindFirstChild("SpawnPart")
+				if not sp or (hrp and (hrp.Position - sp.Position).Magnitude <= 600) then break end
+				task.wait(0.5)
+			end
+			local want = e.pos and Vector3.new(table.unpack(e.pos))
+			local best, bd
+			for _, pp in ipairs(workspace:GetDescendants()) do
+				if pp:IsA("ProximityPrompt") and pp.Enabled and (not e.text or pp.ObjectText == e.text) then
+					local ok, pos = pcall(function() return pp.Parent:GetPivot().Position end)
+					if not ok then ok, pos = pcall(function() return pp.Parent.Position end) end
+					local d = ok and want and (pos - want).Magnitude or math.huge
+					if ok and (not bd or d < bd) then best, bd = { pp = pp, pos = pos }, d end
+				end
+			end
+			if not best then return end
+			walkTo(best.pos, math.max((best.pp.MaxActivationDistance or 10) - 2, 4))
+			pcall(fireproximityprompt, best.pp)
+			segStart = os.clock()
+			return
+		end
+		local args = {}
+		for i = 1, e.n or #e.args do args[i] = dec(e.args[i]) end
+		if e.a == "PlaceGameUnit" then
+			local n0, t0 = #workspace.Units:GetChildren(), os.clock()
+			repeat -- not enough yen yet: retry
+				pcall(function() rep:FireServer("SelectSlot", args[1]) rep:FireServer(e.a, table.unpack(args, 1, e.n)) end)
+				task.wait(1)
+			until #workspace.Units:GetChildren() > n0 or os.clock() - t0 > 25 or not mac.play or getResult() ~= nil
+		elseif e.a:find("Upgrade") then
+			local t0 = os.clock()
+			repeat
+				local y0 = yen()
+				pcall(function() rep:FireServer(e.a, table.unpack(args, 1, e.n)) end)
+				task.wait(0.8)
+			until yen() < y0 or os.clock() - t0 > 25 or not mac.play or getResult() ~= nil
+		else
+			pcall(function() rep:FireServer(e.a, table.unpack(args, 1, e.n)) end)
+		end
+	end
+	function mac.load(name)
+		local ok, d = pcall(function() return HttpService:JSONDecode(readfile(path(name))) end)
+		return ok and type(d) == "table" and d.events or nil
+	end
+	-- AutoRetry can restart the run with no result screen: GameTime falling back = new run
+	local passGT = 0
+	local function restarted()
+		local ok, d = pcall(function() return Nodes.GET_GAME_REPLICA:InvokeSelf().Data end)
+		local gt = ok and type(d) == "table" and tonumber(d.GameTime) or passGT
+		local r = passGT > 20 and gt < passGT - 15
+		passGT = gt
+		return r
+	end
+	task.spawn(function()
+		while STATE.alive() do
+			if mac.play and mac.sel and runStarted() then
+				passGT = 0
+				local events = mac.load(mac.sel)
+				local rep = gpRep()
+				if events and rep then
+					segStart = os.clock()
+					for i, e in ipairs(events) do
+						local new = false
+						while mac.play and getResult() == nil and inGame() and os.clock() - segStart < e.t do
+							task.wait(0.25)
+							if restarted() then new = true break end
+						end
+						if new or restarted() or not (mac.play and getResult() == nil and inGame()) then break end
+						setSt(("Playing '%s': %d/%d  •  %s"):format(mac.sel, i, #events, e.a or e.kind))
+						playEvent(e, gpRep() or rep) -- current replica: a match restart replaces it
+					end
+					setSt(("'%s': pass finished, waiting for the next run."):format(mac.sel))
+				end
+				-- wait for this run to end (result, or a silent AutoRetry restart) before a new pass
+				while mac.play and inGame() and getResult() == nil and not restarted() do task.wait(0.5) end
+				if getResult() ~= nil then task.wait(3) end
+			end
+			task.wait(0.5)
+		end
+	end)
+	TabMacro:Paragraph({ Title = "How it works", Icon = "info",
+		Desc = "Record: turn it on, then start a match and play it by hand (units, upgrades, gates). It saves when the match ends. Play: replays the chosen macro at every run start (placements wait for yen)." })
+	st = TabMacro:Paragraph({ Title = "Status", Desc = "Idle.", Icon = "activity" })
+	TabMacro:Section({ Title = "Record" })
+	TabMacro:Input({ Title = "Macro name", Value = mac.name, Placeholder = "boss rush",
+		Callback = function(v) if v and v ~= "" then mac.name = v saveCfg() end end })
+	recToggle = TabMacro:Toggle({ Title = "Record the next match", Value = mac.rec,
+		Callback = function(on)
+			mac.rec = on
+			saveCfg()
+			if on then mac.play = false pcall(function() playToggle:Set(false) end) setSt("Waiting for a match start to record…")
+			elseif mac.events then mac.events = nil setSt("Recording cancelled.") end
+		end })
+	TabMacro:Section({ Title = "Play" })
+	macroDd = TabMacro:Dropdown({ Title = "Macro", Values = list(), Value = mac.sel,
+		Callback = function(v) mac.sel = v saveCfg() pcall(function() macroDd:Close() end) end })
+	TabMacro:Button({ Title = "Refresh the list", Icon = "refresh-cw", Callback = function() macroDd:Refresh(list()) end })
+	-- delete: two clicks within 5 s, the file can't be recovered
+	local delAsk = 0
+	TabMacro:Button({ Title = "Delete the macro", Desc = "Deletes the chosen macro (click twice to confirm).", Icon = "trash-2",
+		Callback = function()
+			if not (mac.sel and isfile(path(mac.sel))) then return notify("Macro", "Choose a macro first.", 4, "alert-triangle") end
+			if os.clock() - delAsk > 5 then
+				delAsk = os.clock()
+				return notify("Macro", ("Click again to delete '%s'."):format(mac.sel), 5, "trash-2")
+			end
+			delAsk = 0
+			pcall(delfile, path(mac.sel))
+			notify("Macro", ("'%s' deleted."):format(mac.sel), 4, "trash-2")
+			mac.sel, mac.play = nil, false
+			saveCfg()
+			pcall(function() macroDd:Refresh(list()) end)
+		end })
+	-- share a macro as text (Discord...): export copies the chosen one, import saves pasted text under "Macro name"
+	TabMacro:Button({ Title = "Export the macro (copy)", Desc = "Copies the chosen macro as text, to paste to a friend.", Icon = "share",
+		Callback = function()
+			local ok, txt = pcall(readfile, path(mac.sel or ""))
+			if not (mac.sel and ok and txt) then return notify("Macro", "Choose a macro first.", 4, "alert-triangle") end
+			if not pcall(setclipboard, txt) then return notify("Macro", "Your executor can't copy to the clipboard.", 5, "alert-triangle") end
+			notify("Macro", ("'%s' copied (%d characters)."):format(mac.sel, #txt), 4, "share")
+		end })
+	TabMacro:Input({ Title = "Import a macro", Desc = "Paste a macro's text: saved under the 'Macro name' above.", Placeholder = '{"events":[...]}',
+		Callback = function(v)
+			v = (v or ""):gsub("^%s+", ""):gsub("%s+$", "")
+			if v == "" then return end
+			local ok, d = pcall(function() return HttpService:JSONDecode(v) end)
+			if not (ok and type(d) == "table" and type(d.events) == "table") then
+				return notify("Macro", "That text isn't a macro.", 5, "alert-triangle")
+			end
+			pcall(function() writefile(path(mac.name), HttpService:JSONEncode({ events = d.events })) end)
+			pcall(function() macroDd:Refresh(list()) end)
+			notify("Macro", ("Imported '%s' (%d actions)."):format(mac.name, #d.events), 5, "download")
+		end })
+	playToggle = TabMacro:Toggle({ Title = "Play the macro", Desc = "Turn off the game's Auto Play for a pure replay.", Value = mac.play,
+		Callback = function(on)
+			mac.play = on
+			saveCfg()
+			if on then mac.rec = false pcall(function() recToggle:Set(false) end) end
+			setSt(on and ("Waiting for a run start to play '%s'…"):format(tostring(mac.sel)) or "Idle.")
+		end })
+	taskFarm.macro = mac -- Task Farm (Boss Rush) drives it
+
+	-- Boss Rush: walk into the next gate whenever the player is back on the main map.
+	-- The main map is around Map.SpawnPart; a gate's arena is far away (other path, GateSpawnPart).
+	TabMacro:Section({ Title = "Boss Rush" })
+	local gateOn, gateTry, gateFailed = mac.gates == true, 0, setmetatable({}, { __mode = "k" })
+	TabMacro:Toggle({ Title = "Auto-enter gates", Desc = "On the main map, walks to the nearest open gate and enters it (you place the units).",
+		Value = gateOn, Callback = function(on) gateOn = on mac.gates = on saveCfg() end })
+	taskFarm.bossRushGates = function(on) gateOn = on end
+	-- Task Farm in a Boss Rush: gates + the chosen macro on (the toggles show it after the next rejoin)
+	taskFarm.bossRushOn = function()
+		gateOn, mac.gates = true, true
+		if mac.sel and not mac.play then mac.play = true saveCfg() end
+		if not mac.sel then setSt("Task Farm: choose a macro to play in Tools > Macro") end
+	end
+	-- boss fight: use every unlocked ability of my units (the recorded ones used a run-only unit id).
+	-- Fired every 3 s: the server ignores it while on cooldown.
+	TabMacro:Toggle({ Title = "Abilities in the boss fight", Desc = "Boss Rush: after the last gate, uses your units' abilities as soon as they are ready.",
+		Value = mac.bossAbilities ~= false, Callback = function(on) mac.bossAbilities = on saveCfg() end })
+	task.spawn(function()
+		while STATE.alive() do
+			pcall(function()
+				if mac.bossAbilities == false or not inGame() or curGamemode() ~= "BossRush" or getResult() ~= nil then return end
+				local d = Nodes.GET_GAME_REPLICA:InvokeSelf().Data
+				if (tonumber(d.GateIndex) or 0) < (tonumber(d.TotalGateCount) or 6) then return end -- gates left
+				local rep = gpRep()
+				if not rep then return end
+				for _, g in ipairs(mac.gameUnits()) do
+					if g.Owner == LP then
+						local off = type(g.DisabledAbilities) == "table" and g.DisabledAbilities or {}
+						for k, v in pairs(type(g.Abilities) == "table" and g.Abilities or {}) do
+							local name = type(v) == "string" and v or type(k) == "string" and k
+								or type(v) == "table" and (v.Name or v.Ability)
+							if name and not off[name] and not table.find(off, name) then
+								pcall(function() rep:FireServer("ActivateUnitAbility", tostring(g.ID), name) end)
+							end
+						end
+					end
+				end
+			end)
+			task.wait(3)
+		end
+	end)
+	-- stuck run -> restart. Seen twice (2026-12-11/12): after gate 1 the game goes to GateIndex 7/6,
+	-- ActiveGateCount -6, no gate, no enemy, forever. Also: nothing moves (same wave/gate, no enemy) for 90 s
+	TabMacro:Toggle({ Title = "Restart when stuck", Desc = "Boss Rush: restarts the match if it is broken (no gate, no enemy) or nothing happens for 90 s.",
+		Value = mac.stuckRestart ~= false, Callback = function(on) mac.stuckRestart = on saveCfg() end })
+	task.spawn(function()
+		local key, since, brokenSince, lastRestart = nil, os.clock(), nil, 0
+		while STATE.alive() do
+			pcall(function()
+				if mac.stuckRestart == false or not inGame() or curGamemode() ~= "BossRush" or getResult() ~= nil then
+					key, since, brokenSince = nil, os.clock(), nil
+					return
+				end
+				local d = Nodes.GET_GAME_REPLICA:InvokeSelf().Data
+				local gi, tot, act = tonumber(d.GateIndex) or 0, tonumber(d.TotalGateCount) or 6, tonumber(d.ActiveGateCount) or 0
+				local enemies = tonumber(d.EnemyCount) or 0
+				local broken = gi > tot and act < 0 and enemies == 0
+				brokenSince = broken and (brokenSince or os.clock()) or nil
+				local k = ("%s/%s/%s/%s"):format(tostring(d.Wave), gi, act, enemies > 0 and "e" or "-")
+				if k ~= key or enemies > 0 then key, since = k, os.clock() end
+				local why = (brokenSince and os.clock() - brokenSince > 15 and "broken (no gate left)")
+					or (os.clock() - since > 90 and "nothing happened for 90 s")
+				if why and os.clock() - lastRestart > 30 then
+					lastRestart, key, since, brokenSince = os.clock(), nil, os.clock(), nil
+					setSt("Boss Rush: stuck, " .. why .. " → restarting")
+					notify("Boss Rush", "Run stuck (" .. why .. "): restarting.", 5, "rotate-ccw")
+					pcall(function() Actions.GameRestart(true) end)
+				end
+			end)
+			task.wait(2)
+		end
+	end)
+	-- Boss Rush cards (player's rule): a Dark unit buff first, else any Dark card
+	-- (e.g. boss Dark resistance down), else any card
+	local BR_CARDS = require(RS.Shared.Information.GameUpgradesInfo.Cards.BossRush)
+	local function pickCard(cards)
+		local best, bestScore = math.random(1, #cards), 0
+		for i, c in ipairs(cards) do
+			local info = type(c) == "table" and (BR_CARDS[c.Upgrade] or c) or BR_CARDS[c]
+			local score = type(info) == "table" and info.Element == "Dark" and (info.Module == "BossRushElementBuff" and 2 or 1) or 0
+			if score > bestScore then best, bestScore = i, score end
+		end
+		return best
+	end
+	do -- self-check
+		assert(pickCard({ { Upgrade = "BossRushFlameDamage" }, { Upgrade = "BossRushDarkResistance" }, { Upgrade = "BossRushDarkRange" } }) == 3, "boss rush card self-check")
+	end
+	ReplicaClient.OnNew("CardSelectionPrompt", function(r)
+		task.spawn(function()
+			if not (gateOn and curGamemode() == "BossRush") then return end
+			task.wait(3) -- player's request: picking at once bugged the run
+			-- the player may have picked by hand meanwhile: a 2nd answer to one prompt broke the run (23:20)
+			local answered = r.Data and type(r.Data.Responses) == "table" and next(r.Data.Responses) ~= nil
+			local active = true
+			pcall(function() active = ReplicaClient.IsActive(r) ~= false end)
+			if answered or not active then return end
+			local cards = r.Data and r.Data.Parameters and r.Data.Parameters.Cards or {}
+			if #cards > 0 then pcall(function() r:FireServer("Response", { pickCard(cards) }) end) end
+		end)
+	end)
+	-- no auto answer to the "Skip & Fight Boss?" vote: our Continue (Response true) broke the run (2026-12-11)
+	-- team for Boss Rush: loaded in the lobby (the game can't change teams in a match)
+	local teamLoaded = false -- once per lobby visit (every visit is a new client)
+	local function teamList()
+		local pd = pk(Dependencies.PlayerData)
+		local out = {}
+		for _, e in ipairs(taskFarm.entries(type(pd) == "table" and pd.TeamData or {}, "Team")) do out[#out + 1] = e.label end
+		return out
+	end
+	local function loadTeam()
+		local pd = pk(Dependencies.PlayerData)
+		if not (mac.team and type(pd) == "table" and pd.TeamData) or inGame() then return end
+		for _, e in ipairs(taskFarm.entries(pd.TeamData, "Team")) do
+			if e.label == mac.team or (e.unnamed and mac.team:match("^Team (%d+)") == tostring(e.i)) then
+				pcall(function() Actions.LoadUnitTeam(e.i, true) end)
+				teamLoaded = true
+				notify("Boss Rush", ("Team '%s' loaded."):format(mac.team), 4, "users")
+				return
+			end
+		end
+	end
+	local teamDd
+	teamDd = TabMacro:Dropdown({ Title = "Team", Values = teamList(), Value = mac.team,
+		Callback = function(v)
+			pcall(function() teamDd:Close() end)
+			if v == mac.team then return end -- re-selected by a list refresh
+			mac.team = v
+			saveCfg()
+			if inGame() then notify("Boss Rush", "The team will be loaded back in the lobby.", 4, "users") else loadTeam() end
+		end })
+	table.insert(STATE.refreshLists, function() teamDd:Refresh(teamList()) if mac.team then teamDd:Select(mac.team) end end)
+	task.spawn(function()
+		while STATE.alive() do
+			pcall(function()
+				-- player's rule: "Auto-Upgrade Placed Units" on during Boss Rush, off back in the lobby (as Expedition)
+				if not inGame() then
+					taskFarm.setExpUpgrade(false)
+					-- the Task Farm loads its own teams: never swap them behind its back
+					if gateOn and not teamLoaded and not taskFarm.enabled then loadTeam() end
+					return
+				end
+				if gateOn and curGamemode() == "BossRush" then taskFarm.setExpUpgrade(true) end
+				if not (gateOn and curGamemode() == "BossRush" and getResult() == nil) then return end
+				local map, hrp = workspace:FindFirstChild("Map"), LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+				local spawn = map and map:FindFirstChild("SpawnPart")
+				if not (spawn and hrp) or (hrp.Position - spawn.Position).Magnitude > 600 then return end -- in a gate
+				if os.clock() - gateTry < 6 then return end
+				local best, bd
+				for _, g in ipairs(map:GetChildren()) do
+					local pp = g.Name == "CreatedGate" and g:FindFirstChildWhichIsA("ProximityPrompt", true)
+					if pp and pp.Enabled and os.clock() - (gateFailed[g] or -99) > 30 then
+						local d = (g:GetPivot().Position - hrp.Position).Magnitude
+						if not bd or d < bd then best, bd = { g = g, pp = pp }, d end
+					end
+				end
+				if not best then return end
+				gateTry = os.clock()
+				setSt("Boss Rush: walking to a gate")
+				-- stop as soon as this gate is no longer the thing to do (taken, closed, already in an arena,
+				-- run over, toggle off): it kept walking at the wrong moment (23:50)
+				local function keep()
+					return gateOn and best.g.Parent ~= nil and best.pp.Enabled and getResult() == nil
+						and (hrp.Position - spawn.Position).Magnitude <= 600
+				end
+				if walkTo(best.g:GetPivot().Position, math.max((best.pp.MaxActivationDistance or 12) - 3, 4), 30, nil, keep) then
+					if keep() then pcall(fireproximityprompt, best.pp) end
+					setSt("Boss Rush: entering a gate")
+				elseif keep() then
+					gateFailed[best.g] = os.clock() -- couldn't reach it: try another gate for 30 s
+				end
+			end)
+			task.wait(1)
+		end
+	end)
+end)()
 
 pcall(function() TabHome:Select() end)
 notify("Anime Expedition Auto Play", "Menu loaded (Page Down to hide it).", 4, "rbxassetid://108022212299291")
