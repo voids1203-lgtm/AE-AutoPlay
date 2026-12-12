@@ -3224,7 +3224,7 @@ end)
 		return out
 	end
 	local function save()
-		pcall(function() writefile(path(mac.name), HttpService:JSONEncode({ events = mac.events })) end)
+		pcall(function() writefile(path(mac.name), HttpService:JSONEncode({ events = mac.events, mode = mac.mode })) end)
 	end
 	-- a run starts at wave <= 1 in a match; it ends on a result (win or loss)
 	local function runStarted()
@@ -3252,6 +3252,7 @@ end)
 			if mac.rec and not mac.events and runStarted() then
 				lastGT = 0
 				mac.events, recRep, segStart = {}, gpRep(), os.clock()
+				mac.mode = curGamemode() -- the macro is only replayed in this mode
 				setSt("Recording: play the match by hand…")
 				notify("Macro", "Recording started.", 4, "disc")
 			elseif mac.rec and mac.events and runEnded() then
@@ -3316,7 +3317,9 @@ end)
 	end
 	function mac.load(name)
 		local ok, d = pcall(function() return HttpService:JSONDecode(readfile(path(name))) end)
-		return ok and type(d) == "table" and d.events or nil
+		if not (ok and type(d) == "table") then return nil end
+		-- macros saved before the mode was stored were all Boss Rush
+		return d.events, d.mode or "BossRush"
 	end
 	-- AutoRetry can restart the run with no result screen: GameTime falling back = new run
 	local passGT = 0
@@ -3331,9 +3334,10 @@ end)
 		while STATE.alive() do
 			if mac.play and mac.sel and runStarted() then
 				passGT = 0
-				local events = mac.load(mac.sel)
+				local events, mode = mac.load(mac.sel)
 				local rep = gpRep()
-				if events and rep then
+				-- only in the macro's own mode: a Boss Rush macro replayed in every mode (2026-12-12)
+				if events and rep and mode == curGamemode() then
 					segStart = os.clock()
 					for i, e in ipairs(events) do
 						local new = false
@@ -3403,7 +3407,7 @@ end)
 			if not (ok and type(d) == "table" and type(d.events) == "table") then
 				return notify("Macro", "That text isn't a macro.", 5, "alert-triangle")
 			end
-			pcall(function() writefile(path(mac.name), HttpService:JSONEncode({ events = d.events })) end)
+			pcall(function() writefile(path(mac.name), HttpService:JSONEncode({ events = d.events, mode = d.mode })) end)
 			pcall(function() macroDd:Refresh(list()) end)
 			notify("Macro", ("Imported '%s' (%d actions)."):format(mac.name, #d.events), 5, "download")
 		end })
