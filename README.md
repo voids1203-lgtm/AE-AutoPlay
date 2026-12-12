@@ -1,6 +1,6 @@
 # Anime Expedition — Auto Play
 
-Menu (WindUI) for the Roblox game Anime Expedition: Auto Play, Story, Task Farm (Halloween / Expedition / Boss Rush / Rift, with hourly rotation), Boss Rush auto gates + macro record/replay, Challenges, Summon, Discord webhook, anti-AFK.
+Menu (WindUI) for the Roblox game Anime Expedition: Auto Play, Story, Task Farm (Halloween / Expedition / Boss Rush / Gem farm / Rift, with hourly rotation), Boss Rush auto gates + macro record/replay, Challenges, Summon, Discord webhook, anti-AFK.
 
 ## Install
 

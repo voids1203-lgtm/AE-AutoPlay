@@ -365,21 +365,42 @@ local function notify(title, content, dur, icon)
 	end)
 end
 
--- Sidebar: 3 groups so the 8 tabs read as "play / team / tools"
+-- Every Tab:Section() becomes a collapsible box (the tab's first one open, the others closed),
+-- and the elements created after it go inside it: tabs show only titles until opened.
+local function boxedTab(tab)
+	local cur, n = nil, 0
+	return setmetatable({}, { __index = function(_, k)
+		if k == "Section" then
+			return function(_, o)
+				n += 1
+				o.Box, o.BoxBorder = true, true
+				if o.Opened == nil then o.Opened = n == 1 end
+				cur = tab:Section(o)
+				return cur
+			end
+		end
+		local target = (cur and cur[k]) and cur or tab
+		local v = target[k]
+		if type(v) ~= "function" then return v end
+		return function(_, ...) return v(target, ...) end
+	end })
+end
+local function newTab(sec, o) return boxedTab(sec:Tab(o)) end
+local TabHome = newTab(Window, { Title = "Home", Icon = "house" }) -- alone at the top, outside the groups
+-- Sidebar groups: play / task farm / team / tools
 local SecPlay = Window:Section({ Title = "Play", Icon = "gamepad-2", Opened = true })
 local SecTask = Window:Section({ Title = "Task Farm", Icon = "list-checks", Opened = true })
 local SecTeam = Window:Section({ Title = "Team", Icon = "users", Opened = true })
 local SecTools = Window:Section({ Title = "Tools", Icon = "wrench", Opened = true })
-local TabHome = SecPlay:Tab({ Title = "Home", Icon = "house" })
-local TabStory = SecPlay:Tab({ Title = "Story", Icon = "book-open" })
-local TabChallenge = SecPlay:Tab({ Title = "Challenges", Icon = "swords" })
-local TabEclipse = SecPlay:Tab({ Title = "Eclipse", Icon = "sun" })
-local TabRaid = SecPlay:Tab({ Title = "Raid", Icon = "skull" })
-local TabPlay = SecPlay:Tab({ Title = "Other mode", Icon = "play" })
-local TabUnits = SecTeam:Tab({ Title = "Units", Icon = "shield" })
-local TabSummon = SecTeam:Tab({ Title = "Summon", Icon = "sparkles" })
-local TabWebhook = SecTools:Tab({ Title = "Discord", Icon = "send" })
-local TabSettings = SecTools:Tab({ Title = "Settings", Icon = "settings" })
+local TabStory = newTab(SecPlay, { Title = "Story", Icon = "book-open" })
+local TabChallenge = newTab(SecPlay, { Title = "Challenges", Icon = "swords" })
+local TabEclipse = newTab(SecPlay, { Title = "Eclipse", Icon = "sun" })
+local TabRaid = newTab(SecPlay, { Title = "Raid", Icon = "skull" })
+local TabPlay = newTab(SecPlay, { Title = "Other mode", Icon = "play" })
+local TabUnits = newTab(SecTeam, { Title = "Units", Icon = "shield" })
+local TabSummon = newTab(SecTeam, { Title = "Summon", Icon = "sparkles" })
+local TabWebhook = newTab(SecTools, { Title = "Discord", Icon = "send" })
+local TabSettings = newTab(SecTools, { Title = "Settings", Icon = "settings" })
 local TabManual = TabPlay -- manual buttons live under the free-mode settings
 
 ----------------------------------------------------------------------
@@ -394,10 +415,6 @@ local statusPara = TabHome:Paragraph({
 ----------------------------------------------------------------------
 -- Autre mode tab (any game mode, played in a loop)
 ----------------------------------------------------------------------
-TabPlay:Paragraph({
-	Title = "Play another mode",
-	Desc = "For the Story, use the Story tab instead. Here: pick a mode, then turn on the loop below.",
-})
 TabPlay:Section({ Title = "Mode to play" })
 
 local gmDropdown, mapDropdown, actInput, diffDropdown
@@ -452,7 +469,7 @@ diffDropdown = TabPlay:Dropdown({
 local launchDropdown
 launchDropdown = TabPlay:Dropdown({
 	Title = "Launch",
-	Desc = "Solo: the match starts right away. Matchmaking: waits for other players.",
+	Desc = "Solo starts now, Matchmaking waits for players.",
 	Values = { "Solo", "Matchmaking" },
 	Value = sel.Launch,
 	Callback = function(v)
@@ -892,6 +909,8 @@ local taskFarm = {
 		Expedition = { map = "SchoolGroundsExpedition", diff = 3 },
 		-- Boss Rush: team here; gates, cards, abilities and the macro come from Tools > Macro
 		BossRush = {},
+		-- Gem farm: Kings Tomb Mastery Act 1 Hard with the game's auto play (team + preset picked in the menu)
+		GemFarm = {},
 	},
 	riftHour = 0, riftWins = 0, riftLosses = 0, -- this hour; the game allows 2 WINS/hour, a defeat costs nothing
 }
@@ -938,7 +957,7 @@ do
 		if #list == 0 then return taskFarm.main end
 		return list[math.floor(now() / 3600) % #list + 1]
 	end
-	local FARM_OF = { SoulFurnace = "Halloween", Expedition = "Expedition", BossRush = "BossRush" }
+	local FARM_OF = { SoulFurnace = "Halloween", Expedition = "Expedition", BossRush = "BossRush", Mastery = "GemFarm" }
 	-- in a main farm that is not this hour's one (rotation): go back to the lobby, which starts the right one
 	function taskFarm.wrongFarm(gm)
 		return FARM_OF[gm] ~= nil and FARM_OF[gm] ~= taskFarm.mainNow()
@@ -1137,7 +1156,7 @@ do
 			pcall(function() Actions.GameRestart(true) end)
 			return
 		end
-		if gm == "SoulFurnace" then
+		if gm == "SoulFurnace" or gm == "Mastery" then
 			if taskFarm.riftDue() and getResult() == nil then
 				setStatus("Task Farm: the rift is open → back to lobby")
 				saveLoop()
@@ -1249,6 +1268,15 @@ do
 		elseif main == "BossRush" then
 			setStatus("Task Farm: launching Boss Rush…")
 			local qd = { Gamemode = "BossRush", MapName = "BeniBossRush", GateIndex = 1 }
+			pcall(function() Actions.CancelMatchmaking() end)
+			pcall(function() Actions.SetQueueData(qd) end)
+			pcall(function() Actions.PartySetQueueData(qd) end)
+			task.wait(0.15)
+			pcall(function() Actions.PartyStartGame(qd) end)
+			waitFor(function() return inGame() or queued() end, 20)
+		elseif main == "GemFarm" then
+			setStatus("Task Farm: launching Gem farm (Kings Tomb Mastery)…")
+			local qd = { Gamemode = "Mastery", MapName = "KingsTomb", ActName = "Act 1", Difficulty = "Hard" }
 			pcall(function() Actions.CancelMatchmaking() end)
 			pcall(function() Actions.SetQueueData(qd) end)
 			pcall(function() Actions.PartySetQueueData(qd) end)
@@ -1651,7 +1679,7 @@ end)
 TabPlay:Section({ Title = "Loop" })
 TabPlay:Toggle({
 	Title = "Play this mode in a loop",
-	Desc = "Launches the chosen mode, plays it with the game's Auto Play, then starts again.",
+	Desc = "Launch, play with Auto Play, repeat.",
 	Icon = "power",
 	Value = running and not story.enabled, -- restored loop after a rejoin shows as on
 	Callback = function(on)
@@ -1806,7 +1834,7 @@ TabStory:Toggle({
 
 TabStory:Toggle({
 	Title = "Farm the end act forever",
-	Desc = "Once the end act is won, replays it forever (e.g. start = end = Hollow Desert Act 2 for Spear Fragments).",
+	Desc = "Once the end act is won, replays it forever.",
 	Icon = "repeat",
 	Value = story.farm == true,
 	Callback = function(on)
@@ -1961,7 +1989,7 @@ end
 
 local summonStatus = TabSummon:Paragraph({
 	Title = "Auto Summon",
-	Desc = "In the lobby, if a wanted unit is on the Standard/Mini banner, walks to Summon and rolls (within your gem budget).",
+	Desc = "Rolls when a wanted unit is on the banner (within your budget).",
 	Icon = "sparkles",
 })
 for i = 1, 3 do
@@ -2018,12 +2046,12 @@ end)
 ----------------------------------------------------------------------
 local chStatus = TabChallenge:Paragraph({
 	Title = "Auto challenges",
-	Desc = "Plays every challenge still available (Regular x3 every 30 min, Daily, Weekly), then resumes the Story.",
+	Desc = "Plays every available challenge, then resumes the Story.",
 	Icon = "swords",
 })
 chToggle = TabChallenge:Toggle({
 	Title = "Enable challenges",
-	Desc = "Also starts the loop if it's off (it then waits in the lobby between resets).",
+	Desc = "Also starts the loop if it's off.",
 	Icon = "power",
 	Value = chCfg.enabled,
 	Callback = function(on)
@@ -2079,12 +2107,12 @@ end)
 ----------------------------------------------------------------------
 local eclStatus = TabEclipse:Paragraph({
 	Title = "Eclipse Infinite (Griffith quest)",
-	Desc = "Farms souls on the eclipsed map and picks the cards. 150 souls → trade at the Broken Falcon NPC (Crimson Shore).",
+	Desc = "150 souls → Broken Falcon NPC (Crimson Shore).",
 	Icon = "sun",
 })
 eclToggle = TabEclipse:Toggle({
 	Title = "Farm souls",
-	Desc = "Plays the eclipsed map in a loop until the goal (after challenges, before the Story).",
+	Desc = "Loops the eclipsed map until the goal.",
 	Icon = "power",
 	Value = eclCfg.enabled,
 	Callback = function(on)
@@ -2110,7 +2138,7 @@ TabEclipse:Dropdown({
 })
 TabEclipse:Toggle({
 	Title = "Pick cards automatically",
-	Desc = "Takes your meter's card unless it's too dangerous, otherwise a neutral buff (+35% damage…).",
+	Desc = "Your meter's card unless too dangerous, else a neutral buff.",
 	Value = eclCfg.autoCards ~= false,
 	Callback = function(on) eclCfg.autoCards = on; saveEclipse() end,
 })
@@ -2185,7 +2213,7 @@ TabRaid:Paragraph({
 TabRaid:Section({ Title = "Act 4 (hidden): fragments" })
 fragToggle = TabRaid:Toggle({
 	Title = "Farm fragments",
-	Desc = "Advances the Story to Hollow Desert Act 3, then replays it (1 guaranteed fragment per win).",
+	Desc = "Story up to Hollow Desert Act 3, then replays it (1 fragment per win).",
 	Icon = "gem",
 	Value = raidCfg.fragFarm == true,
 	Callback = function(on)
@@ -2454,7 +2482,7 @@ end)
 
 TabWebhook:Paragraph({
 	Title = "Match summaries on Discord",
-	Desc = "Posts a summary of every match to a Discord channel: result, map, time, damage, rewards.",
+	Desc = "Sends each match's summary to Discord.",
 	Icon = "send",
 })
 TabWebhook:Input({
@@ -2814,7 +2842,6 @@ do
 	local function refreshAll() for _, f in ipairs(STATE.refreshLists) do pcall(f) end end
 	Tab:Button({
 		Title = "Refresh teams & presets",
-		Desc = "Re-reads your teams and Auto Play presets (after creating or renaming one).",
 		Icon = "refresh-cw",
 		Callback = refreshAll,
 	})
@@ -2838,7 +2865,7 @@ do
 	end
 	taskFarm.toggle = Tab:Toggle({
 		Title = "Start the Task Farm",
-		Desc = "Farms the main mode in a loop; at xx:00 back to the lobby, solo rift up to 2 wins, then back to the main farm.",
+		Desc = "Main farm in a loop, rift at xx:00.",
 		Icon = "power",
 		Value = taskFarm.enabled,
 		Callback = function(on)
@@ -2853,24 +2880,24 @@ do
 			notify("Task Farm", on and "Started." or "Stopped.", 3, on and "play" or "pause")
 		end,
 	})
-	Tab:Section({ Title = "Main farm" })
+	local FARMS = { "Halloween", "BossRush", "GemFarm", "Expedition" }
+	local Main = Tab:Section({ Title = "Main farm", Icon = "target", Box = true, BoxBorder = true, Opened = true })
 	local mainDd
-	mainDd = Tab:Dropdown({
+	mainDd = Main:Dropdown({
 		Title = "Main farm",
-		Values = { "Halloween", "Expedition", "BossRush" },
+		Values = FARMS,
 		Value = taskFarm.main,
 		Callback = function(v) taskFarm.main = v taskFarm.save() pcall(function() mainDd:Close() end) end,
 	})
-	Tab:Toggle({
-		Title = "Alternate main farms every hour",
-		Desc = "One farm per hour in the order chosen below, the rift in between (e.g. Halloween → rift → Boss Rush → rift → …). Off: always the main farm above.",
+	Main:Toggle({
+		Title = "Alternate every hour",
+		Desc = "One farm per hour, in the order below (rift in between).",
 		Value = taskFarm.rotate == true,
 		Callback = function(on) taskFarm.rotate = on taskFarm.save() end,
 	})
-	local rotDd
-	rotDd = Tab:Dropdown({
-		Title = "Farms to alternate (in order)",
-		Values = { "Halloween", "BossRush", "Expedition" },
+	Main:Dropdown({
+		Title = "Farms to alternate",
+		Values = FARMS,
 		Value = type(taskFarm.rotation) == "table" and taskFarm.rotation or {},
 		Multi = true,
 		AllowNone = true,
@@ -2881,47 +2908,49 @@ do
 			taskFarm.save()
 		end,
 	})
-	for _, name in ipairs({ "Halloween", "Expedition", "BossRush", "Rift" }) do
-		if name == "Halloween" then Tab:Section({ Title = "Halloween" }) end
-		if name == "BossRush" then
-			Tab:Section({ Title = "Boss Rush" })
-			Tab:Paragraph({ Title = "How it plays", Icon = "info",
-				Desc = "Plays the macro chosen in Tools > Macro (record one first), enters the gates, picks Dark cards, uses abilities on the boss, restarts a stuck run. Auto-Upgrade Placed Units is on only during Boss Rush." })
+	-- one collapsed box per task: title only until opened
+	local INFO = {
+		Halloween = { "Halloween", "ghost" },
+		BossRush = { "Boss Rush", "swords", "Plays the macro from Tools > Macro: gates, Dark cards, boss abilities, restarts a stuck run." },
+		GemFarm = { "Gem farm", "gem", "Kings Tomb Mastery, Act 1 Hard, with the game's Auto Play." },
+		Expedition = { "Expedition", "map", "Units on the payload, re-placed after each move, always Continue." },
+		Rift = { "Rift", "zap", "xx:00 → xx:15, solo, 2 wins max." },
+	}
+	for _, name in ipairs({ "Halloween", "BossRush", "GemFarm", "Expedition", "Rift" }) do
+		local info = INFO[name]
+		local S = Tab:Section({ Title = info[1], Icon = info[2], Box = true, BoxBorder = true, Opened = false })
+		if info[3] then S:Paragraph({ Title = info[3] }) end
+		if name == "Rift" then
+			S:Toggle({
+				Title = "Do the rift",
+				Value = taskFarm.rift,
+				Callback = function(on) taskFarm.rift = on taskFarm.save() end,
+			})
 		end
 		if name == "Expedition" then
-			Tab:Section({ Title = "Expedition (Payload Defense)" })
-			Tab:Paragraph({ Title = "How it plays", Desc = "Places farm then units 1-5 on the payload, re-places them after each move, always Continue (never Extract), random cards. Auto-Upgrade Placed Units is on only during Expedition.", Icon = "info" })
 			local MAPS = { "SchoolGroundsExpedition", "FlowerForestExpedition", "DressrosaExpedition", "WestCityExpedition" }
 			local mapDd, diffDd
-			mapDd = Tab:Dropdown({
+			mapDd = S:Dropdown({
 				Title = "Map",
 				Values = MAPS,
 				Value = taskFarm.tasks.Expedition.map,
 				Callback = function(v) taskFarm.tasks.Expedition.map = v taskFarm.save() pcall(function() mapDd:Close() end) end,
 			})
-			diffDd = Tab:Dropdown({
+			diffDd = S:Dropdown({
 				Title = "Difficulty",
 				Values = { "1", "2", "3" },
 				Value = tostring(taskFarm.tasks.Expedition.diff),
 				Callback = function(v) taskFarm.tasks.Expedition.diff = tonumber(v) taskFarm.save() pcall(function() diffDd:Close() end) end,
 			})
 		end
-		if name == "Rift" then
-			Tab:Section({ Title = "Rift (xx:00 → xx:15, solo, 2 wins max)" })
-			Tab:Toggle({
-				Title = "Do the rift",
-				Value = taskFarm.rift,
-				Callback = function(on) taskFarm.rift = on taskFarm.save() end,
-			})
-		end
 		for _, key in ipairs((name == "Expedition" or name == "BossRush") and { "team" } or { "team", "preset" }) do
 			local dd
-						table.insert(STATE.refreshLists, function()
+			table.insert(STATE.refreshLists, function()
 				dd:Refresh(names(key))
 				if taskFarm.tasks[name][key] then dd:Select(taskFarm.tasks[name][key]) end
 			end)
-			dd = Tab:Dropdown({
-				Title = key == "team" and "Team" or "Preset Auto Play",
+			dd = S:Dropdown({
+				Title = key == "team" and "Team" or "Auto Play preset",
 				Values = names(key),
 				Value = taskFarm.tasks[name][key],
 				Callback = function(v)
@@ -2933,8 +2962,8 @@ do
 			})
 		end
 		if name == "Halloween" then
-			Tab:Toggle({
-				Title = "Auto-forge: Final Boss 1st, SPA Boost 2nd",
+			S:Toggle({
+				Title = "Auto-forge: Final Boss, then SPA Boost",
 				Value = taskFarm.forge,
 				Callback = function(on) taskFarm.forge = on taskFarm.save() end,
 			})
@@ -2962,7 +2991,7 @@ local summaryPara = TabHome:Paragraph({ Title = "Summary", Desc = "…", Icon = 
 TabHome:Section({ Title = "Control" })
 TabHome:Button({
 	Title = "Stop everything",
-	Desc = "Stops the loop, the Story, challenges and the Task Farm. Nothing resumes on the next rejoin.",
+	Desc = "Stops everything; nothing resumes on rejoin.",
 	Icon = "octagon-x",
 	Callback = function()
 		running, chOnly = false, false
@@ -3022,7 +3051,7 @@ end)
 -- until yen drops. Unit ids differ between runs: an id argument is stored as "n-th unit placed".
 ----------------------------------------------------------------------
 ;(function() -- own function: the main chunk is at Luau's 200-registers limit
-	local TabMacro = SecTools:Tab({ Title = "Macro", Icon = "disc" })
+	local TabMacro = newTab(SecTools, { Title = "Macro", Icon = "disc" })
 	local DIR = "AE_Macros"
 	pcall(function() if not isfolder(DIR) then makefolder(DIR) end end)
 	local SKIP = { CollectPickup = true, Response = true, Reroll = true }
@@ -3326,7 +3355,7 @@ end)
 		end
 	end)
 	TabMacro:Paragraph({ Title = "How it works", Icon = "info",
-		Desc = "Record: turn it on, then start a match and play it by hand (units, upgrades, gates). It saves when the match ends. Play: replays the chosen macro at every run start (placements wait for yen)." })
+		Desc = "Record: turn on, play a match by hand, saved at the end. Play: replays the chosen macro every run." })
 	st = TabMacro:Paragraph({ Title = "Status", Desc = "Idle.", Icon = "activity" })
 	TabMacro:Section({ Title = "Record" })
 	TabMacro:Input({ Title = "Macro name", Value = mac.name, Placeholder = "boss rush",
@@ -3391,7 +3420,7 @@ end)
 	-- The main map is around Map.SpawnPart; a gate's arena is far away (other path, GateSpawnPart).
 	TabMacro:Section({ Title = "Boss Rush" })
 	local gateOn, gateTry, gateFailed = mac.gates == true, 0, setmetatable({}, { __mode = "k" })
-	TabMacro:Toggle({ Title = "Auto-enter gates", Desc = "On the main map, walks to the nearest open gate and enters it (you place the units).",
+	TabMacro:Toggle({ Title = "Auto-enter gates", Desc = "Walks into the nearest open gate.",
 		Value = gateOn, Callback = function(on) gateOn = on mac.gates = on saveCfg() end })
 	taskFarm.bossRushGates = function(on) gateOn = on end
 	-- Task Farm in a Boss Rush: gates + the chosen macro on (the toggles show it after the next rejoin)
@@ -3402,7 +3431,7 @@ end)
 	end
 	-- boss fight: use every unlocked ability of my units (the recorded ones used a run-only unit id).
 	-- Fired every 3 s: the server ignores it while on cooldown.
-	TabMacro:Toggle({ Title = "Abilities in the boss fight", Desc = "Boss Rush: after the last gate, uses your units' abilities as soon as they are ready.",
+	TabMacro:Toggle({ Title = "Abilities in the boss fight", Desc = "After the last gate, uses abilities when ready.",
 		Value = mac.bossAbilities ~= false, Callback = function(on) mac.bossAbilities = on saveCfg() end })
 	task.spawn(function()
 		while STATE.alive() do
@@ -3430,7 +3459,7 @@ end)
 	end)
 	-- stuck run -> restart. Seen twice (2026-12-11/12): after gate 1 the game goes to GateIndex 7/6,
 	-- ActiveGateCount -6, no gate, no enemy, forever. Also: nothing moves (same wave/gate, no enemy) for 90 s
-	TabMacro:Toggle({ Title = "Restart when stuck", Desc = "Boss Rush: restarts the match if it is broken (no gate, no enemy) or nothing happens for 90 s.",
+	TabMacro:Toggle({ Title = "Restart when stuck", Desc = "Restarts a broken run, or one frozen for 90 s.",
 		Value = mac.stuckRestart ~= false, Callback = function(on) mac.stuckRestart = on saveCfg() end })
 	task.spawn(function()
 		local key, since, brokenSince, lastRestart = nil, os.clock(), nil, 0
