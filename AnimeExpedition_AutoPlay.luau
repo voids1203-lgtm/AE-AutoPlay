@@ -1050,9 +1050,19 @@ do
 	-- in Story RedLake: walk to Broken Falcon, trade the souls, take the next quest (= next Falcon), check Shiny
 	local function falconTrade()
 		local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+		local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
 		if not hrp then return end
-		hrp.CFrame = CFrame.new(FALCON_NPC + Vector3.new(4, 3, 0))
-		task.wait(1)
+		-- human pace (player's rule): like spam-clicking through the dialogue, ~5-6 s for the whole visit
+		local function pause(a, b) task.wait(a + math.random() * (b - a)) end
+		local stop = FALCON_NPC + Vector3.new(4, 0, 0)
+		hrp.CFrame = CFrame.new(FALCON_NPC + Vector3.new(12, 3, math.random(-4, 4)))
+		pause(0.3, 0.6)
+		if hum then
+			hum:MoveTo(stop)
+			waitFor(function() return (hrp.Position - stop).Magnitude < 6 end, 3)
+		end
+		hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(FALCON_NPC.X, hrp.Position.Y, FALCON_NPC.Z))
+		pause(0.8, 1.4)
 		if falconQuestActive() and eclipseSouls() >= eclCfg.target then
 			-- the chosen kind if it has enough, else the other one (right card can give either)
 			local kind = eclCfg.falconItem == "Sacrifice" and "Sacrifice" or "Redemption"
@@ -1064,6 +1074,7 @@ do
 			end
 			eclCfg.falconTrades = (eclCfg.falconTrades or 0) + 1
 			saveEclipse()
+			pause(1, 1.8)
 		end
 		if not falconQuestActive() then
 			local b = newestFalcon()
@@ -1081,6 +1092,7 @@ do
 		local f = newestFalcon()
 		if f and f.Shiny then return falconStop("SHINY Broken Falcon obtained! Hunt stopped.") end
 		setStatus("Shiny Falcon: new Falcon not shiny → Eclipse")
+		pause(0.8, 1.5)
 		saveLoop()
 		returnToLobby()
 		waitFor(function() return not inGame() end, 30)
@@ -3338,7 +3350,7 @@ end)
 		end
 	end)
 	local function saveCfg()
-		pcall(function() writefile(CFG, HttpService:JSONEncode({ rec = mac.rec, play = mac.play, name = mac.name, sel = mac.sel, gates = mac.gates, team = mac.team })) end)
+		pcall(function() writefile(CFG, HttpService:JSONEncode({ rec = mac.rec, play = mac.play, name = mac.name, sel = mac.sel, gates = mac.gates, team = mac.team, continueVote = mac.continueVote })) end)
 	end
 	local st -- status paragraph
 	local function setSt(t) pcall(function() st:SetDesc(t) end) end
@@ -3608,25 +3620,75 @@ end)
 		while STATE.alive() do
 			if mac.play and mac.sel and runStarted() then
 				passGT = 0
+				local fresh = false -- the run restarted during this pass
 				local events, mode = mac.load(mac.sel)
 				local rep = gpRep()
 				-- only in the macro's own mode: a Boss Rush macro replayed in every mode (2026-12-12)
 				if events and rep and mode == curGamemode() then
 					segStart = os.clock()
+					-- with "Auto-enter gates" the recorded gate times don't match this run (Continue makes gates
+					-- faster: boss placements came ~110 s late, 2026-12-14). Sync on the real moves instead:
+					-- prompt k waits for the k-th gate entry, the part after the last gate for the return to the
+					-- main map (= boss fight), then keeps its own spacing.
+					local lastPrompt, nPrompts = 0, 0
+					for i, e in ipairs(events) do if e.kind == "prompt" then lastPrompt, nPrompts = i, nPrompts + 1 end end
+					local entries, exits, entryAt = 0, 0, os.clock()
+					local passAlive = true
+					task.spawn(function()
+						local wasMain = true
+						while passAlive and STATE.alive() do
+							local map, hrp = workspace:FindFirstChild("Map"), LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+							local sp = map and map:FindFirstChild("SpawnPart")
+							if sp and hrp then
+								local main = (hrp.Position - sp.Position).Magnitude <= 600
+								if wasMain and not main then entries, entryAt = entries + 1, os.clock()
+								elseif main and not wasMain then exits = exits + 1 end
+								wasMain = main
+							end
+							task.wait(0.25)
+						end
+					end)
+					local promptNo = 0
 					for i, e in ipairs(events) do
 						local new = false
+						if mac.gates and e.kind == "prompt" then
+							promptNo += 1
+							local t0 = os.clock()
+							while mac.play and getResult() == nil and inGame() and entries < promptNo and os.clock() - t0 < 300 do
+								task.wait(0.25)
+								if restarted() then fresh = true break end
+							end
+							if fresh or not (mac.play and getResult() == nil and inGame()) then break end
+							-- events after a prompt are timed from it: from the real entry here
+							segStart = entries >= promptNo and entryAt or os.clock()
+							setSt(("Playing '%s': gate %d"):format(mac.sel, promptNo))
+							continue -- nothing to fire: the gate walker entered it
+						elseif mac.gates and nPrompts > 0 and i == lastPrompt + 1 then
+							local t0 = os.clock()
+							while mac.play and getResult() == nil and inGame() and exits < nPrompts and os.clock() - t0 < 300 do
+								task.wait(0.25)
+								if restarted() then fresh = true break end
+							end
+							if fresh then break end
+							segStart = os.clock() - e.t
+						end
 						while mac.play and getResult() == nil and inGame() and os.clock() - segStart < e.t do
 							task.wait(0.25)
 							if restarted() then new = true break end
 						end
-						if new or restarted() or not (mac.play and getResult() == nil and inGame()) then break end
+						if new or restarted() then fresh = true end
+						if fresh or not (mac.play and getResult() == nil and inGame()) then break end
 						setSt(("Playing '%s': %d/%d  •  %s"):format(mac.sel, i, #events, e.a or e.kind))
 						playEvent(e, gpRep() or rep) -- current replica: a match restart replaces it
 					end
+					passAlive = false
 					setSt(("'%s': pass finished, waiting for the next run."):format(mac.sel))
 				end
-				-- wait for this run to end (result, or a silent AutoRetry restart) before a new pass
-				while mac.play and inGame() and getResult() == nil and not restarted() do task.wait(0.5) end
+				-- wait for this run to end (result, or a silent AutoRetry restart) before a new pass.
+				-- Already restarted during the pass: the new run is on, replay now (it waited the whole run, 2026-12-14)
+				if not fresh then
+					while mac.play and inGame() and getResult() == nil and not restarted() do task.wait(0.5) end
+				end
 				if getResult() ~= nil then task.wait(3) end
 			end
 			task.wait(0.5)
@@ -3794,7 +3856,23 @@ end)
 			if #cards > 0 then pcall(function() r:FireServer("Response", { pickCard(cards) }) end) end
 		end)
 	end)
-	-- no auto answer to the "Skip & Fight Boss?" vote: our Continue (Response true) broke the run (2026-12-11)
+	-- "Skip & Fight Boss?" vote (VotePrompt): Continue = Response true. An instant answer broke the run
+	-- (2026-12-11), so like the cards: wait 3 s, and skip it if already answered / closed.
+	TabMacro:Toggle({ Title = "Continue instead of Boss Fight", Desc = "Answers the Skip & Fight Boss vote with Continue (after 3 s).",
+		Value = mac.continueVote == true, Callback = function(on) mac.continueVote = on saveCfg() end })
+	ReplicaClient.OnNew("VotePrompt", function(r)
+		task.spawn(function()
+			if not (mac.continueVote and gateOn and curGamemode() == "BossRush") then return end
+			local p = r.Data and r.Data.Parameters
+			if type(p) == "table" and p.AcceptText and p.AcceptText ~= "Continue" then return end -- another vote
+			task.wait(3)
+			local answered = r.Data and type(r.Data.Responses) == "table" and next(r.Data.Responses) ~= nil
+			local active = true
+			pcall(function() active = ReplicaClient.IsActive(r) ~= false end)
+			if answered or not active then return end
+			pcall(function() r:FireServer("Response", true) end)
+		end)
+	end)
 	-- team for Boss Rush: loaded when picked, in the lobby (the game can't change teams in a match)
 	local function teamList()
 		local pd = pk(Dependencies.PlayerData)
