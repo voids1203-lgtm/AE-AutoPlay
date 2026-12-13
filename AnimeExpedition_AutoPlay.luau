@@ -670,7 +670,7 @@ ReplicaClient.OnNew("CardSelectionPrompt", function(replica)
 		task.wait(1)
 		local cards = replica.Data and replica.Data.Parameters and replica.Data.Parameters.Cards or {}
 		if #cards == 0 then return end
-		local i = pickCard(cards, eclCfg.side)
+		local i = eclCfg.side == "Right card" and #cards or pickCard(cards, eclCfg.side)
 		pcall(function() replica:FireServer("Response", { i }) end)
 		local c = cards[i]
 		pcall(function() notify("Eclipse", "Map: " .. tostring(c.Name or c.Upgrade), 3, "layers") end)
@@ -2160,8 +2160,8 @@ eclToggle = TabEclipse:Toggle({
 TabEclipse:Section({ Title = "Settings" })
 TabEclipse:Dropdown({
 	Title = "Souls to farm",
-	Desc = "Redemption → Silver Falcon (buff)  •  Sacrifice → 5th God Hand (DPS)",
-	Values = { "Redemption", "Sacrifice" },
+	Desc = "Redemption → Silver Falcon (buff)  •  Sacrifice → 5th God Hand (DPS)  •  Right card: always the rightmost card",
+	Values = { "Redemption", "Sacrifice", "Right card" },
 	Value = eclCfg.side,
 	Callback = function(v) eclCfg.side = v; saveEclipse() end,
 })
