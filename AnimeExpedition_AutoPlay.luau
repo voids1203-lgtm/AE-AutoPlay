@@ -597,23 +597,34 @@ local ReplicaClient = require(RS.Shared.ReplicaClient)
 local ECLIPSE_FILE = "AE_AutoPlay_eclipse.json"
 local ECLIPSE_MAX_FAILS = 3 -- defeats in a row, then stop farming (team too weak)
 local eclToggle
-local eclCfg = { enabled = false, autoCards = true, side = "Redemption", target = 150, fails = 0 }
+local eclCfg = { enabled = false, autoCards = true, side = "Redemption", target = 150, fails = 0,
+	falconItem = "Redemption", falconTrades = 0 }
 pcall(function()
 	if isfile(ECLIPSE_FILE) then
 		for k, v in pairs(HttpService:JSONDecode(readfile(ECLIPSE_FILE))) do eclCfg[k] = v end
 	end
 end)
+eclCfg.falconOn = false -- set by the Task Farm while the Shiny Falcon hunt runs
 local function saveEclipse()
 	pcall(function() writefile(ECLIPSE_FILE, HttpService:JSONEncode(eclCfg)) end)
 end
-local function eclipseSouls()
+-- souls are items (Redeemed / Sacrificed Soul); quest OwnSouls is only a 0/1 objective (seen 2026-12-14)
+local function soulCount(item)
 	local pd = pk(Dependencies.PlayerData)
-	local q = pd and pd.QuestData and pd.QuestData.EclipseEvent
-	local o = q and q.Quests and q.Quests.Quest and q.Quests.Quest.ObjectiveProgress
-	return o and tonumber(o.OwnSouls) or 0
+	local it = type(pd) == "table" and pd.ItemData and pd.ItemData[item]
+	return it and tonumber(it.Amount) or 0
+end
+-- kind: "Redemption" | "Sacrifice"; nil = the larger of the two
+local function eclipseSouls(kind)
+	local r, s = soulCount("RedemptionGriffithShard"), soulCount("SacrificeGriffithShard")
+	if kind == "Redemption" then return r elseif kind == "Sacrifice" then return s end
+	return math.max(r, s)
 end
 local function eclipseMap()
-	local ok, m = pcall(function() return EclipseEvent:GetTaggedMap(serverNow()) end)
+	-- GetTaggedMap's own require fails from the executor ("non-RobloxScript module", 2026-12-14): same formula here
+	local ok, m = pcall(function()
+		return Maps:GetRandomMap("Infinite", EclipseEvent:GetSeed(serverNow()), { "SpiritCity", "RedLake", "HillOfSwords" })
+	end)
 	return ok and m or nil
 end
 local eclSkipMap -- eclipsed map that would not launch (locked chapter): skipped until the eclipse moves
@@ -622,6 +633,43 @@ local function nextEclipse()
 	local m = eclipseMap()
 	if not m or m == eclSkipMap then return nil end
 	return { Gamemode = "EclipseEvent", MapName = m, ActName = "Act 1", Difficulty = "Hard" }
+end
+
+-- Shiny Broken Falcon hunt (Task Farm "ShinyFalcon"): quest -> 150 souls -> trade at the NPC -> new quest gives
+-- a new Broken Falcon (only one quest Falcon at a time) -> until one is Shiny. Seen 2026-12-14:
+-- NPC dialogue = Actions.RequestEventReplica(scope, "EclipseEvent", "StartQuest" | "ExchangeSouls", item).
+local FALCON_NPC = Vector3.new(3022.6, 1620.5, 2741.8) -- Broken Falcon, Story RedLake (Crimson Shore)
+local FALCON_ITEM = { Redemption = "RedemptionGriffithShard", Sacrifice = "SacrificeGriffithShard" }
+local function falconQuestActive()
+	local pd = pk(Dependencies.PlayerData)
+	local q = pd and pd.QuestData and pd.QuestData.EclipseEvent
+	q = q and q.Quests and q.Quests.Quest
+	return q ~= nil and not q.Claimed
+end
+local function newestFalcon()
+	local pd, best = pk(Dependencies.PlayerData), nil
+	for _, u in pairs(type(pd) == "table" and pd.UnitData or {}) do
+		if type(u) == "table" and u.Asset == "Griffith" and (not best or (u.ObtainedAt or 0) > (best.ObtainedAt or 0)) then best = u end
+	end
+	return best
+end
+-- Actions.RequestEventReplica silently does nothing from the executor: call the event's node like it does
+-- (Nodes["EVENT_NODE_<EventData replica id>"]:Request(...), 2026-12-14)
+local function eclipseRequest(...)
+	local args = { ... }
+	task.spawn(function() -- may yield on the server answer: never block the loop on it
+		pcall(function()
+			for id = 1, 2000 do
+				local ok, r = pcall(ReplicaClient.FromId, id)
+				if ok and r and r.Token == "EventData" and r.Data.EventName == "EclipseEvent" then
+					local req = Nodes["EVENT_NODE_" .. id]:Request(table.unpack(args))
+					req:Timeout(10)
+					req:Wait()
+					return
+				end
+			end
+		end)
+	end)
 end
 
 -- Card scores. Own meter: MeterGain minus how much harder the card makes the run (lost at wave 28
@@ -666,11 +714,12 @@ ReplicaClient.OnNew("CardSelectionPrompt", function(replica)
 	task.spawn(function()
 		local ms = pk(Dependencies.MapState)
 		local p = type(ms) == "table" and ms.Parameters
-		if not eclCfg.autoCards or not p or p.Gamemode ~= "EclipseEvent" then return end
+		if not (eclCfg.autoCards or eclCfg.falconOn) or not p or p.Gamemode ~= "EclipseEvent" then return end
 		task.wait(1)
 		local cards = replica.Data and replica.Data.Parameters and replica.Data.Parameters.Cards or {}
 		if #cards == 0 then return end
-		local i = eclCfg.side == "Right card" and #cards or pickCard(cards, eclCfg.side)
+		-- the Shiny Falcon hunt always takes the right card (player's rule)
+		local i = (eclCfg.falconOn or eclCfg.side == "Right card") and #cards or pickCard(cards, eclCfg.side)
 		pcall(function() replica:FireServer("Response", { i }) end)
 		local c = cards[i]
 		pcall(function() notify("Eclipse", "Map: " .. tostring(c.Name or c.Upgrade), 3, "layers") end)
@@ -940,6 +989,8 @@ local taskFarm = {
 		BossRush = {},
 		-- Gem farm: Kings Tomb Mastery Act 1 Hard with the game's auto play (team + preset picked in the menu)
 		GemFarm = {},
+		-- Shiny Falcon hunt: Eclipse runs (right card) until 150 souls, trade + new quest at Broken Falcon (Story RedLake)
+		ShinyFalcon = {},
 	},
 	riftHour = 0, riftWins = 0, riftLosses = 0, -- this hour; the game allows 2 WINS/hour, a defeat costs nothing
 }
@@ -986,7 +1037,55 @@ do
 		if #list == 0 then return taskFarm.main end
 		return list[math.floor(now() / 3600) % #list + 1]
 	end
-	local FARM_OF = { SoulFurnace = "Halloween", Expedition = "Expedition", BossRush = "BossRush", Mastery = "GemFarm" }
+	local FARM_OF = { SoulFurnace = "Halloween", Expedition = "Expedition", BossRush = "BossRush", Mastery = "GemFarm",
+		EclipseEvent = "ShinyFalcon" }
+	local function falconStop(msg)
+		taskFarm.enabled, running = false, false
+		taskFarm.save()
+		saveLoop()
+		pcall(function() taskFarm.toggle:Set(false) end)
+		setStatus("Shiny Falcon: " .. msg)
+		notify("Shiny Falcon", msg, 30, "sparkles")
+	end
+	-- in Story RedLake: walk to Broken Falcon, trade the souls, take the next quest (= next Falcon), check Shiny
+	local function falconTrade()
+		local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+		if not hrp then return end
+		hrp.CFrame = CFrame.new(FALCON_NPC + Vector3.new(4, 3, 0))
+		task.wait(1)
+		if falconQuestActive() and eclipseSouls() >= eclCfg.target then
+			-- the chosen kind if it has enough, else the other one (right card can give either)
+			local kind = eclCfg.falconItem == "Sacrifice" and "Sacrifice" or "Redemption"
+			if eclipseSouls(kind) < eclCfg.target then kind = kind == "Sacrifice" and "Redemption" or "Sacrifice" end
+			setStatus(("Shiny Falcon: trading %d %s souls…"):format(eclipseSouls(kind), kind))
+			eclipseRequest("ExchangeSouls", FALCON_ITEM[kind])
+			if not waitFor(function() return not falconQuestActive() or eclipseSouls(kind) < eclCfg.target end, 20) then
+				return falconStop("the trade was refused: talk to Broken Falcon once by hand, then restart.")
+			end
+			eclCfg.falconTrades = (eclCfg.falconTrades or 0) + 1
+			saveEclipse()
+		end
+		if not falconQuestActive() then
+			local b = newestFalcon()
+			local before = b and b.ObtainedAt or 0
+			setStatus("Shiny Falcon: taking the next quest (new Broken Falcon)…")
+			eclipseRequest("StartQuest")
+			waitFor(function()
+				local f = newestFalcon()
+				return falconQuestActive() and f ~= nil and (f.ObtainedAt or 0) > before
+			end, 20)
+			if not falconQuestActive() then
+				return falconStop("could not restart the quest: talk to Broken Falcon by hand.")
+			end
+		end
+		local f = newestFalcon()
+		if f and f.Shiny then return falconStop("SHINY Broken Falcon obtained! Hunt stopped.") end
+		setStatus("Shiny Falcon: new Falcon not shiny → Eclipse")
+		saveLoop()
+		returnToLobby()
+		waitFor(function() return not inGame() end, 30)
+		return true
+	end
 	-- in a main farm that is not this hour's one (rotation): go back to the lobby, which starts the right one
 	function taskFarm.wrongFarm(gm)
 		return FARM_OF[gm] ~= nil and FARM_OF[gm] ~= taskFarm.mainNow()
@@ -1140,6 +1239,18 @@ do
 		local ms = pk(Dependencies.MapState)
 		local gm = curGamemode() or (type(ms) == "table" and ms.Parameters and ms.Parameters.Gamemode)
 		if not gm then return end -- still loading
+		local falcon = taskFarm.mainNow() == "ShinyFalcon"
+		eclCfg.falconOn = falcon
+		if falcon and gm == "Story" and ms and ms.Parameters and ms.Parameters.MapName == "RedLake" then
+			return falconTrade()
+		end
+		if falcon and gm == "EclipseEvent" and eclipseSouls() >= eclCfg.target and getResult() == nil then
+			setStatus(("Shiny Falcon: %d souls → Broken Falcon"):format(eclipseSouls()))
+			saveLoop()
+			returnToLobby()
+			waitFor(function() return not inGame() end, 15)
+			return true
+		end
 		if taskFarm.wrongFarm(gm) and getResult() == nil then
 			setStatus(("Task Farm: %s's hour is over → %s"):format(FARM_OF[gm], taskFarm.mainNow()))
 			saveLoop()
@@ -1216,6 +1327,9 @@ do
 				taskFarm.riftWins, RIFT_WINS, taskFarm.riftLosses, leave and "lobby" or "replaying"))
 		else
 			leave = taskFarm.riftDue() or taskFarm.wrongFarm(res.Gamemode)
+				-- Eclipse: enough souls, or the eclipse moved to another map (every 30 min); Story = the NPC visit
+				or (res.Gamemode == "EclipseEvent" and (eclipseSouls() >= eclCfg.target or eclipseMap() ~= res.MapName))
+				or (res.Gamemode == "Story" and taskFarm.mainNow() == "ShinyFalcon")
 			setStatus(("Task Farm: %s done → %s"):format(FARM_OF[res.Gamemode] or res.Gamemode, leave and "lobby" or "replaying"))
 		end
 		if leave or res.RestartDisabled then
@@ -1306,6 +1420,26 @@ do
 		elseif main == "GemFarm" then
 			setStatus("Task Farm: launching Gem farm (Kings Tomb Mastery)…")
 			local qd = { Gamemode = "Mastery", MapName = "KingsTomb", ActName = "Act 1", Difficulty = "Hard" }
+			pcall(function() Actions.CancelMatchmaking() end)
+			pcall(function() Actions.SetQueueData(qd) end)
+			pcall(function() Actions.PartySetQueueData(qd) end)
+			task.wait(0.15)
+			pcall(function() Actions.PartyStartGame(qd) end)
+			waitFor(function() return inGame() or queued() end, 20)
+		elseif main == "ShinyFalcon" then
+			eclCfg.falconOn = true
+			local f = newestFalcon()
+			if f and f.Shiny then return falconStop("you already have a SHINY quest Broken Falcon. Hunt stopped.") end
+			local qd
+			if falconQuestActive() and eclipseSouls() < eclCfg.target then
+				local m = eclipseMap()
+				if not m then setStatus("Shiny Falcon: waiting for the eclipsed map…") task.wait(5) return end
+				setStatus(("Shiny Falcon: Eclipse on %s (%d / %d souls)…"):format(m, eclipseSouls(), eclCfg.target))
+				qd = { Gamemode = "EclipseEvent", MapName = m, ActName = "Act 1", Difficulty = "Hard" }
+			else
+				setStatus("Shiny Falcon: going to Broken Falcon (Story Crimson Shore)…")
+				qd = { Gamemode = "Story", MapName = "RedLake", ActName = "Act 1", Difficulty = "Normal" }
+			end
 			pcall(function() Actions.CancelMatchmaking() end)
 			pcall(function() Actions.SetQueueData(qd) end)
 			pcall(function() Actions.PartySetQueueData(qd) end)
@@ -2171,6 +2305,86 @@ TabEclipse:Toggle({
 	Value = eclCfg.autoCards ~= false,
 	Callback = function(on) eclCfg.autoCards = on; saveEclipse() end,
 })
+TabEclipse:Section({ Title = "Shiny Falcon hunt", Icon = "sparkles" })
+local falconPara = TabEclipse:Paragraph({ Title = "Shiny Falcon hunt", Desc = "…", Icon = "sparkles" })
+TabEclipse:Dropdown({
+	Title = "Trade the 150 souls for",
+	Desc = "Redemption → Silver Falcon item  •  Sacrifice → Femto item",
+	Values = { "Redemption", "Sacrifice" },
+	Value = eclCfg.falconItem,
+	Callback = function(v) eclCfg.falconItem = v; saveEclipse() end,
+})
+do -- team of the hunt = the ShinyFalcon task's team (same setting as in the Tasks tab)
+	local function teams()
+		local pd, out = pk(Dependencies.PlayerData), {}
+		for _, e in ipairs(taskFarm.entries(type(pd) == "table" and pd.TeamData or {}, "Team")) do out[#out + 1] = e.label end
+		return out
+	end
+	local dd
+	dd = TabEclipse:Dropdown({
+		Title = "Team",
+		Values = teams(),
+		Value = taskFarm.tasks.ShinyFalcon.team,
+		Callback = function(v)
+			taskFarm.tasks.ShinyFalcon.team = v
+			taskFarm.loadedTeam = nil
+			taskFarm.save()
+			pcall(function() dd:Close() end)
+		end,
+	})
+	table.insert(STATE.refreshLists, function()
+		dd:Refresh(teams())
+		if taskFarm.tasks.ShinyFalcon.team then dd:Select(taskFarm.tasks.ShinyFalcon.team) end
+	end)
+	local function presets()
+		local pd, out = pk(Dependencies.PlayerData), {}
+		local list = type(pd) == "table" and pd.AutoPlayData and pd.AutoPlayData.Presets or {}
+		for _, e in ipairs(taskFarm.entries(list, "Preset")) do out[#out + 1] = e.label end
+		return out
+	end
+	local pdd
+	pdd = TabEclipse:Dropdown({
+		Title = "Auto Play preset",
+		Values = presets(),
+		Value = taskFarm.tasks.ShinyFalcon.preset,
+		Callback = function(v)
+			taskFarm.tasks.ShinyFalcon.preset = v
+			taskFarm.save()
+			pcall(function() pdd:Close() end)
+		end,
+	})
+	table.insert(STATE.refreshLists, function()
+		pdd:Refresh(presets())
+		if taskFarm.tasks.ShinyFalcon.preset then pdd:Select(taskFarm.tasks.ShinyFalcon.preset) end
+	end)
+end
+TabEclipse:Button({
+	Title = "Start the hunt",
+	Desc = "Task Farm with Shiny Falcon as main farm (team/preset: Tasks tab). Stops on a Shiny.",
+	Icon = "play",
+	Callback = function()
+		taskFarm.main, taskFarm.rotate = "ShinyFalcon", false
+		story.enabled = false
+		taskFarm.enabled, running = true, true
+		taskFarm.loadedTeam = nil
+		taskFarm.save()
+		saveLoop()
+		pcall(function() taskFarm.toggle:Set(true) end)
+		notify("Shiny Falcon", "Hunt started.", 4, "play")
+	end,
+})
+task.spawn(function()
+	while STATE.alive() do
+		pcall(function()
+			local f = newestFalcon()
+			falconPara:SetDesc(("Quest: %s  •  souls %d / %d\nCurrent quest Falcon: %s  •  trades done: %d\nHunt: %s"):format(
+				falconQuestActive() and "active" or "done (next one at the NPC)", eclipseSouls(), eclCfg.target,
+				f and (f.Shiny and "SHINY" or "not shiny") or "none", eclCfg.falconTrades or 0,
+				(taskFarm.enabled and taskFarm.mainNow() == "ShinyFalcon") and "ON" or "OFF"))
+		end)
+		task.wait(3)
+	end
+end)
 task.spawn(function()
 	while STATE.alive() do
 		pcall(function()
@@ -2439,18 +2653,48 @@ local function buildEmbed(res)
 	}
 end
 
-local function postHook(embed)
+local function postHook(embed, content)
 	if not validHookUrl(hookCfg.url) then return false, "invalid webhook URL" end
 	local ok, resp = pcall(request, {
 		Url = hookCfg.url,
 		Method = "POST",
 		Headers = { ["Content-Type"] = "application/json" },
-		Body = HttpService:JSONEncode({ username = "AE AutoPlay", embeds = { embed } }),
+		Body = HttpService:JSONEncode({ username = "AE AutoPlay", content = content, embeds = { embed },
+			allowed_mentions = content and { parse = { "everyone" } } or nil }),
 	})
 	if not ok then return false, tostring(resp) end
 	local code = type(resp) == "table" and resp.StatusCode
 	return code == 200 or code == 204, code and ("HTTP " .. code) or tostring(resp)
 end
+
+-- any new Shiny unit -> @everyone (player's rule). shinyAt = newest ObtainedAt already announced,
+-- saved in the webhook file so a drop just before a rejoin is still announced once.
+task.spawn(function()
+	while STATE.alive() do
+		pcall(function()
+			local pd = pk(Dependencies.PlayerData)
+			if type(pd) ~= "table" or type(pd.UnitData) ~= "table" then return end
+			if not hookCfg.shinyAt then hookCfg.shinyAt = serverNow() saveHook() return end -- first run: old shinies don't count
+			local newest = hookCfg.shinyAt
+			for _, u in pairs(pd.UnitData) do
+				local at = type(u) == "table" and u.Shiny and tonumber(u.ObtainedAt) or 0
+				if at > hookCfg.shinyAt then
+					newest = math.max(newest, at)
+					if hookCfg.enabled then
+						task.spawn(function()
+							local sent, why = postHook({ title = "✨ SHINY " .. tostring(u.Asset) .. " ✨", color = 0xFFD700,
+								footer = { text = "Anime Expedition AutoPlay" }, timestamp = DateTime.now():ToIsoDate() },
+								"@everyone Shiny " .. tostring(u.Asset) .. " dropped!")
+							if not sent then warn("[AE-HOOK] shiny post failed: " .. tostring(why)) end
+						end)
+					end
+				end
+			end
+			if newest > hookCfg.shinyAt then hookCfg.shinyAt = newest saveHook() end
+		end)
+		task.wait(2)
+	end
+end)
 
 -- one post per result table (same Heartbeat watch as the recorder: with AutoNext a result lives ~0.09 s)
 task.spawn(function()
@@ -2909,7 +3153,7 @@ do
 			notify("Task Farm", on and "Started." or "Stopped.", 3, on and "play" or "pause")
 		end,
 	})
-	local FARMS = { "Halloween", "BossRush", "GemFarm", "Expedition" }
+	local FARMS = { "Halloween", "BossRush", "GemFarm", "Expedition", "ShinyFalcon" }
 	local Main = Tab:Section({ Title = "Main farm", Icon = "target", Box = true, BoxBorder = true, Opened = true })
 	local mainDd
 	mainDd = Main:Dropdown({
@@ -2944,8 +3188,9 @@ do
 		GemFarm = { "Gem farm", "gem", "Kings Tomb Mastery, Act 1 Hard, with the game's Auto Play." },
 		Expedition = { "Expedition", "map", "Units on the payload, re-placed after each move, always Continue." },
 		Rift = { "Rift", "zap", "xx:00 → xx:15, solo, 2 wins max." },
+		ShinyFalcon = { "Shiny Falcon", "sparkles", "Eclipse (right card) to 150 souls, trade at Broken Falcon, new quest, until a Shiny Falcon. Trade item: Eclipse tab." },
 	}
-	for _, name in ipairs({ "Halloween", "BossRush", "GemFarm", "Expedition", "Rift" }) do
+	for _, name in ipairs({ "Halloween", "BossRush", "GemFarm", "Expedition", "ShinyFalcon", "Rift" }) do
 		local info = INFO[name]
 		local S = Tab:Section({ Title = info[1], Icon = info[2], Box = true, BoxBorder = true, Opened = false })
 		if info[3] then S:Paragraph({ Title = info[3] }) end
