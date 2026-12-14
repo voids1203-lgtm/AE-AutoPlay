@@ -2726,7 +2726,7 @@ task.spawn(function()
 		if inGame() and hookWave ~= prevWave then
 			if prevWave and prevWave >= math.min(hookMaxWave or 10, 10) and (hookWave or 0) < prevWave
 				and os.clock() - lastResAt > 10 and type(res) ~= "table"
-				and not (params and params.Gamemode == "Expedition") then -- Expedition: every node restarts its waves
+				and not (params and (params.Gamemode == "Expedition" or params.Gamemode == "BossRush")) then -- every node / gate restarts its waves
 				local now, rewards = snap(), {}
 				for a, n in pairs(now) do
 					if bag and n > (bag[a] or 0) then rewards[#rewards + 1] = { Asset = a, Amount = n - (bag[a] or 0) } end
