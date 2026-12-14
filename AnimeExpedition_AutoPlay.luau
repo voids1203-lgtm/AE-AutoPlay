@@ -1127,11 +1127,12 @@ do
 		return FARM_OF[gm] ~= nil and FARM_OF[gm] ~= taskFarm.mainNow()
 	end
 	do -- self-check: a 2-farm rotation alternates every hour
-		local saved = { taskFarm.rotate, taskFarm.rotation }
-		taskFarm.rotate, taskFarm.rotation = true, { "Halloween", "BossRush" }
+		local saved = { taskFarm.rotate, taskFarm.rotation, taskFarm.scrap }
+		-- scrap off during the check: an unfinished Scrap quest makes mainNow() "Expedition" (broke a friend's menu 2026-12-14)
+		taskFarm.rotate, taskFarm.rotation, taskFarm.scrap = true, { "Halloween", "BossRush" }, false
 		local a = taskFarm.mainNow()
+		taskFarm.rotate, taskFarm.rotation, taskFarm.scrap = saved[1], saved[2], saved[3]
 		assert(a == "Halloween" or a == "BossRush", "rotation self-check")
-		taskFarm.rotate, taskFarm.rotation = saved[1], saved[2]
 	end
 	-- teams/presets of the player: TeamData has STRING keys ("1"), presets number keys; a never-renamed
 	-- entry has no Name (only DefaultName) -> label it so every player's list is complete
