@@ -1014,7 +1014,7 @@ do
 	end)
 	function taskFarm.save()
 		local snap = {}
-		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg", "riftSkipHour", "rotate", "rotation" }) do snap[k] = taskFarm[k] end
+		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg", "riftSkipHour", "rotate", "rotation", "scrap" }) do snap[k] = taskFarm[k] end
 		pcall(function() writefile(FILE, HttpService:JSONEncode(snap)) end)
 	end
 	local function now() return workspace:GetServerTimeNow() end
@@ -1032,7 +1032,31 @@ do
 			and taskFarm.riftSkipHour ~= hourStart() -- no portal found in the lobby this hour: don't bounce back
 	end
 	-- "Alternate": one main farm per hour, in list order (Halloween -> rift -> Boss Rush -> rift -> ...)
+	-- Scholar's Trial (West City board): "Collect 350 Mechanical Scrap" = Expedition East Town (WestCityExpedition) diff 3.
+	-- Comes before the main farm (the rift still comes first), turns itself off for good at 350.
+	local SCRAP_GOAL = 350
+	function taskFarm.scrapCount()
+		local pd = pk(Dependencies.PlayerData) or {}
+		local q = ((pd.QuestData or {}).Map_WestCity or {}).Quests
+		q = type(q) == "table" and q.Gohan
+		if type(q) ~= "table" then return nil end
+		if q.Completed then return SCRAP_GOAL end
+		return tonumber((q.ObjectiveProgress or {}).ExpeditionMaterial4) or 0
+	end
+	function taskFarm.scrapDue()
+		if not taskFarm.scrap then return false end
+		local n = taskFarm.scrapCount()
+		if n and n < SCRAP_GOAL then return true end
+		if n then -- done: off for good, back to the main farm
+			taskFarm.scrap = false
+			taskFarm.save()
+			pcall(function() taskFarm.scrapToggle:Set(false) end)
+			notify("Scrap quest", ("%d / %d Mechanical Scrap: done, back to the main farm."):format(n, SCRAP_GOAL), 15, "check")
+		end
+		return false
+	end
 	function taskFarm.mainNow()
+		if taskFarm.scrapDue() then return "Expedition" end
 		local list = taskFarm.rotate and type(taskFarm.rotation) == "table" and taskFarm.rotation or {}
 		if #list == 0 then return taskFarm.main end
 		return list[math.floor(now() / 3600) % #list + 1]
@@ -1460,8 +1484,10 @@ do
 			waitFor(function() return inGame() or queued() end, 20)
 		elseif main == "Expedition" then
 			local t = taskFarm.tasks.Expedition
-			setStatus("Task Farm: launching Expedition…")
-			local qd = { Gamemode = "Expedition", MapName = t.map, DifficultyLevel = t.diff }
+			local scrap = taskFarm.scrapDue()
+			setStatus(scrap and ("Task Farm: Scrap quest %d / %d → Expedition East Town diff 3…"):format(taskFarm.scrapCount() or 0, SCRAP_GOAL)
+				or "Task Farm: launching Expedition…")
+			local qd = { Gamemode = "Expedition", MapName = scrap and "WestCityExpedition" or t.map, DifficultyLevel = scrap and 3 or t.diff }
 			pcall(function() Actions.CancelMatchmaking() end)
 			pcall(function() Actions.SetQueueData(qd) end)
 			pcall(function() Actions.PartySetQueueData(qd) end)
@@ -3227,6 +3253,12 @@ do
 				Title = "Do the rift",
 				Value = taskFarm.rift,
 				Callback = function(on) taskFarm.rift = on taskFarm.save() end,
+			})
+			taskFarm.scrapToggle = S:Toggle({
+				Title = "Scrap quest (350 Mechanical Scrap)",
+				Desc = "Expedition East Town diff 3 before the main farm (after the rift), off by itself at 350 (Scholar's Trial).",
+				Value = taskFarm.scrap == true,
+				Callback = function(on) taskFarm.scrap = on taskFarm.save() end,
 			})
 		end
 		if name == "Expedition" then
