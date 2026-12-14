@@ -2588,7 +2588,7 @@ task.spawn(function()
 		if inGame() then
 			pcall(function()
 				local d = Nodes.GET_GAME_REPLICA:InvokeSelf().Data
-				hookWave, hookMaxWave, hookHp = d.Wave, d.MaxWave, d.BaseHealth
+				hookWave, hookMaxWave, hookHp, STATE.hookGT = d.Wave, d.MaxWave, d.BaseHealth, tonumber(d.GameTime)
 			end)
 		end
 		task.wait(2)
@@ -2711,6 +2711,7 @@ end)
 -- one post per result table (same Heartbeat watch as the recorder: with AutoNext a result lives ~0.09 s)
 task.spawn(function()
 	local posted, lastResAt, prevWave, params, prevHp, bag = nil, 0, nil, nil, nil, nil
+	local prevGT -- Boss Rush: a run ends with no result screen, GameTime falling back is the only trace (gates keep it)
 	-- item amounts at run start: rewards of a run with no result screen = the difference
 	local function snap()
 		local pd, t = pk(Dependencies.PlayerData) or {}, {}
@@ -2736,15 +2737,30 @@ task.spawn(function()
 					Gamemode = (params and params.Gamemode or "?") .. " (no result screen)" }
 				res.Wave, lastResAt = prevWave, os.clock()
 			end
-			if (hookWave or 0) <= 1 then bag = snap() end
+			if (hookWave or 0) <= 1 and not (params and params.Gamemode == "BossRush") then bag = snap() end
 			prevWave = hookWave -- never write hookWave here: setting it back to the max re-fired every sample (17:07 spam)
+		end
+		local hookGT = STATE.hookGT
+		if inGame() and hookGT ~= prevGT and params and params.Gamemode == "BossRush" then
+			if prevGT and prevGT > 20 and (hookGT or 0) < prevGT - 15 and os.clock() - lastResAt > 10 and type(res) ~= "table" then
+				local now, rewards = snap(), {}
+				for a, n in pairs(now) do
+					if bag and n > (bag[a] or 0) then rewards[#rewards + 1] = { Asset = a, Amount = n - (bag[a] or 0) } end
+				end
+				local stuck = STATE.brStuckAt and os.clock() - STATE.brStuckAt < 30
+				res = { Victory = not stuck and (prevHp or 0) > 0, Rewards = rewards, MapName = params.MapName,
+					Gamemode = "BossRush" .. (stuck and " (stuck, restarted)" or ""), Wave = prevWave }
+				lastResAt = os.clock()
+			end
+			if (hookGT or 99) < 15 and (not bag or (prevGT or 0) >= 15) then bag = snap() end -- items at run start
+			prevGT = hookGT
 		end
 		if hookHp then prevHp = hookHp end
 		if inGame() and not params then
 			local ms = pk(Dependencies.MapState)
 			params = type(ms) == "table" and ms.Parameters or nil
 		elseif not inGame() then
-			params, prevWave, bag = nil, nil, nil
+			params, prevWave, bag, prevGT = nil, nil, nil, nil
 		end
 		if type(res) == "table" and res ~= posted then
 			posted = res
@@ -3820,6 +3836,7 @@ end)
 					or (os.clock() - since > 90 and "nothing happened for 90 s")
 				if why and os.clock() - lastRestart > 30 then
 					lastRestart, key, since, brokenSince = os.clock(), nil, os.clock(), nil
+					STATE.brStuckAt = os.clock()
 					setSt("Boss Rush: stuck, " .. why .. " → restarting")
 					notify("Boss Rush", "Run stuck (" .. why .. "): restarting.", 5, "rotate-ccw")
 					pcall(function() Actions.GameRestart(true) end)
