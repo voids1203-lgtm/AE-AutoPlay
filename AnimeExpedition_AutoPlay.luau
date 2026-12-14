@@ -1028,12 +1028,12 @@ do
 	end
 	-- rift worth going to (clock based: portals only exist in the lobby)
 	function taskFarm.riftDue()
-		return taskFarm.rift and now() % 3600 < RIFT_LAST_ENTRY and taskFarm.riftLeft() > 0
+		return taskFarm.rift and not taskFarm.scrapDue() and now() % 3600 < RIFT_LAST_ENTRY and taskFarm.riftLeft() > 0
 			and taskFarm.riftSkipHour ~= hourStart() -- no portal found in the lobby this hour: don't bounce back
 	end
 	-- "Alternate": one main farm per hour, in list order (Halloween -> rift -> Boss Rush -> rift -> ...)
 	-- Scholar's Trial (West City board): "Collect 350 Mechanical Scrap" = Expedition East Town (WestCityExpedition) diff 3.
-	-- Comes before the main farm (the rift still comes first), turns itself off for good at 350.
+	-- Its own task (player's rule): replaces the main farm AND the rift until 350, then turns itself off for good.
 	local SCRAP_GOAL = 350
 	function taskFarm.scrapCount()
 		local pd = pk(Dependencies.PlayerData) or {}
@@ -3254,14 +3254,14 @@ do
 				Value = taskFarm.rift,
 				Callback = function(on) taskFarm.rift = on taskFarm.save() end,
 			})
+		end
+		if name == "Expedition" then
 			taskFarm.scrapToggle = S:Toggle({
 				Title = "Scrap quest (350 Mechanical Scrap)",
-				Desc = "Expedition East Town diff 3 before the main farm (after the rift), off by itself at 350 (Scholar's Trial).",
+				Desc = "Its own task: only Expedition East Town diff 3 (no rift, no main farm) until 350 (Scholar's Trial), then off by itself.",
 				Value = taskFarm.scrap == true,
 				Callback = function(on) taskFarm.scrap = on taskFarm.save() end,
 			})
-		end
-		if name == "Expedition" then
 			local MAPS = { "SchoolGroundsExpedition", "FlowerForestExpedition", "DressrosaExpedition", "WestCityExpedition" }
 			local mapDd, diffDd
 			mapDd = S:Dropdown({
