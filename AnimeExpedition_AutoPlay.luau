@@ -16,6 +16,7 @@ local STATE = STATE or {
 	alive = function() return true end,
 	connect = function(signal, fn) return signal:Connect(fn) end,
 }
+STATE.version = "1.1" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
 STATE.refreshLists = {} -- dropdowns filled from the player's own teams/presets (PlayerData can arrive late)
 
 ----------------------------------------------------------------------
@@ -298,7 +299,7 @@ end)
 
 local Window = WindUI:CreateWindow({
 	Title = "Anime Expedition",
-	Author = "Auto Play",
+	Author = "Auto Play v" .. STATE.version,
 	Icon = LOGO,
 	Size = loadSavedSize() or DEFAULT_SIZE,
 	Theme = "Potassium",
@@ -2738,6 +2739,56 @@ task.spawn(function()
 	end
 end)
 
+-- Task Farm session (Discord /resume): every finished run since the Task Farm was started, in a file (survives rejoins)
+task.spawn(function()
+	local FILE = "AE_AutoPlay_session.json"
+	local okI, ItemsInfo = pcall(require, RS.Shared.Information.Items)
+	local function load()
+		local ok, t = pcall(function() return HttpService:JSONDecode(readfile(FILE)) end)
+		return ok and type(t) == "table" and t or nil
+	end
+	local function save()
+		STATE.sessionVer = (STATE.sessionVer or 0) + 1
+		pcall(writefile, FILE, HttpService:JSONEncode(STATE.session))
+	end
+	function STATE.sessionReset()
+		local pd = pk(Dependencies.PlayerData) or {}
+		STATE.session = { start = os.time(), runs = 0, wins = 0, losses = 0, modes = {}, items = {}, level0 = tonumber(pd.Level) }
+		save()
+	end
+	function STATE.sessionAdd(res)
+		local se = STATE.session
+		if not se or not taskFarm.enabled then return end
+		se.runs += 1
+		if res.Victory == true then se.wins += 1 else se.losses += 1 end
+		local gm = tostring(res.Gamemode or "?"):gsub(" %(.*%)$", "")
+		se.modes[gm] = (se.modes[gm] or 0) + 1
+		for _, r in pairs(res.Rewards or {}) do
+			local a, n = r.Asset or (r.Data and r.Data.Asset), tonumber(r.Amount) or 0
+			if a and n > 0 then se.items[a] = (se.items[a] or 0) + n end
+		end
+		save()
+	end
+	-- what /resume shows: drops with their in-game names and rarity
+	function STATE.sessionPayload()
+		local se = STATE.session
+		if not se then return nil end
+		local pd = pk(Dependencies.PlayerData) or {}
+		local drops = {}
+		for a, n in pairs(se.items) do
+			if a ~= "Gem" and a ~= "Gold" and a ~= "PlayerEXP" and a ~= "UnitEXP" then
+				local info = okI and ItemsInfo[a]
+				drops[#drops + 1] = { n = info and info.DisplayName or a, a = n, r = info and info.Rarity or nil }
+			end
+		end
+		return { start = se.start, runs = se.runs, wins = se.wins, losses = se.losses, modes = se.modes, drops = drops,
+			gems = se.items.Gem or 0, gold = se.items.Gold or 0, xp = se.items.PlayerEXP or 0, unitxp = se.items.UnitEXP or 0,
+			level0 = se.level0, level = tonumber(pd.Level) }
+	end
+	STATE.session = load()
+	if not STATE.session and taskFarm.enabled then STATE.sessionReset() end
+end)
+
 -- one post per result table (same Heartbeat watch as the recorder: with AutoNext a result lives ~0.09 s)
 task.spawn(function()
 	local posted, lastResAt, prevWave, params, prevHp, bag = nil, 0, nil, nil, nil, nil
@@ -2794,6 +2845,7 @@ task.spawn(function()
 		end
 		if type(res) == "table" and res ~= posted then
 			posted = res
+			pcall(STATE.sessionAdd, res)
 			if hookCfg.enabled and (res.Victory == true or hookCfg.defeats) then
 				-- a bad field must never kill the watcher for every later match
 				local ok, embed = pcall(buildEmbed, res)
@@ -3202,6 +3254,7 @@ do
 		Callback = function(on)
 			if on == taskFarm.enabled then return end
 			taskFarm.enabled = on
+			if on then pcall(STATE.sessionReset) end -- /resume counts from here
 			taskFarm.loadedTeam = nil -- reload the team on the first lobby visit
 			if on then story.enabled = false end
 			running = on
@@ -3365,6 +3418,7 @@ TabHome:Button({
 		STATE.stopEverything("button")
 	end,
 })
+TabHome:Paragraph({ Title = "Version v" .. STATE.version, Desc = "Update logs: CHANGELOG.md on the GitHub repo (and posted on Discord).", Icon = "tag" })
 TabHome:Paragraph({
 	Title = "Tip",
 	Desc = "Page Down hides / shows the menu. To start: Story tab, Task Farm, or Other mode for other modes.",
@@ -4099,7 +4153,7 @@ task.spawn(function() -- own function: the main chunk is at Luau's 200-local lim
 		elseif cmd == "start" then
 			if not taskFarm.enabled then pcall(function() taskFarm.toggle:Set(true) end) end
 			if not taskFarm.enabled then -- the toggle didn't fire its callback
-				taskFarm.enabled, taskFarm.loadedTeam, story.enabled, running = true, nil, false, true
+				taskFarm.enabled, taskFarm.loadedTeam, story.enabled, running = true, nil, false, true pcall(STATE.sessionReset)
 			end
 			running = true
 			taskFarm.save()
@@ -4126,9 +4180,12 @@ task.spawn(function() -- own function: the main chunk is at Luau's 200-local lim
 			local body = { token = cfg.token }
 			-- status only when it changed (D1 free tier: 100k writes/day), at least every 5 min
 			if ok and (enc ~= lastSent or os.clock() - sentAt > 300) then body.status = HttpService:JSONDecode(enc) end
+			local sv = STATE.sessionVer
+			if sv and sv ~= STATE.sessionSent then body.session = STATE.sessionPayload() end
 			local st, data = post("/api/poll", body)
 			if st == 200 and data then
 				if body.status then lastSent, sentAt = enc, os.clock() end
+				if body.session then STATE.sessionSent = sv end
 				for _, c in ipairs(data.cmds or {}) do pcall(run, c) end
 			elseif st == 401 then
 				cfg.token = nil
