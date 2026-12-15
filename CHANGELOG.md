@@ -1,23 +1,23 @@
 # Update logs
 
 ## v1.1 — 2026-12-15
-**Added**
-- Discord `/resume`: Task Farm session summary (runs, wins, time, player XP, gems, gold, modes) and every drop, sorted by rarity. Counts from when the Task Farm is started.
+**Ajouté**
+- Commande Discord `/resume` : résumé de la session Task Farm (runs, wins, durée, XP joueur, gems, gold, modes) et tous les drops, triés par rareté. Compte depuis le lancement de la Task Farm.
 
 ## v1.0 — 2026-12-15
-First numbered version. Version shown in Home and in the menu title.
+Première version numérotée. La version s'affiche dans Home et dans le titre du menu.
 
-**Added**
-- Discord bot: `/link`, `/status`, `/farm`, `/task`, `/rift`, `/scrap`, `/lobby` (Discord tab > Link key).
-- Scrap quest (Tasks > Expedition): Expedition East Town diff 3 until 350 Mechanical Scrap, then back to the main farm.
-- Boss Rush: "Continue" option on the vote after each gate.
+**Ajouté**
+- Bot Discord : `/link`, `/status`, `/farm`, `/task`, `/rift`, `/scrap`, `/lobby` (onglet Discord > Link key).
+- Scrap quest (Tasks > Expedition) : Expedition East Town diff 3 jusqu'à 350 Mechanical Scrap, puis retour au main farm.
+- Boss Rush : option « Continue » au vote après chaque gate.
 
-**Changed**
-- Boss Rush: Continue and card pick after 1.5 s (was 3 s).
-- Boss Rush: the macro follows the real gate entries and the boss return.
-- Boss Rush webhook: one per full run, no longer one per gate.
-- Stop everything: needs 2 clicks within 3 s.
+**Changé**
+- Boss Rush : Continue et choix de carte après 1,5 s (au lieu de 3 s).
+- Boss Rush : la macro suit les vraies entrées de gate et le retour au boss.
+- Webhook Boss Rush : un seul par run complète, plus un par gate.
+- Stop everything : 2 clics en moins de 3 s.
 
-**Fixed**
-- Rift skipped for the hour: waits 20 s in the lobby for the portals.
-- Menu crash on load (empty tabs) when the Scrap quest was on.
+**Corrigé**
+- Rift sauté pour l'heure : le menu attend 20 s au lobby que les portails apparaissent.
+- Crash du menu au chargement (onglets vides) quand la Scrap quest était cochée.
