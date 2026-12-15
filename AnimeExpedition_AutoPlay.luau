@@ -818,6 +818,7 @@ do
 end
 
 local function setStatus(s)
+	STATE.lastStatus = s -- sent to the Discord remote
 	pcall(function() statusPara:SetDesc(s) end)
 end
 
@@ -3323,6 +3324,29 @@ end
 ----------------------------------------------------------------------
 local function onOff(b) return b and "ON" or "OFF" end
 local summaryPara = TabHome:Paragraph({ Title = "Summary", Desc = "…", Icon = "list" })
+-- shared by the Home button and the Discord remote (/farm stop)
+STATE.stopEverything = function(src)
+	pcall(function() appendfile("AE_AutoPlay_stops.txt", os.date("%Y-%m-%d %H:%M:%S") .. " Stop everything (" .. tostring(src) .. ")\n") end)
+	running, chOnly = false, false
+	story.enabled = false
+	chCfg.enabled = false -- else the Challenges toggle restarts the loop on the next rejoin
+	saveChallenge()
+	pcall(function() chToggle:Set(false) end)
+	eclCfg.enabled = false
+	saveEclipse()
+	pcall(function() eclToggle:Set(false) end)
+	raidCfg.act4, raidCfg.fragFarm, raidCfg.farm = false, false, false
+	saveRaid()
+	pcall(function() raidToggle:Set(false) end)
+	pcall(function() farmToggle:Set(false) end)
+	pcall(function() fragToggle:Set(false) end)
+	taskFarm.enabled = false
+	taskFarm.save()
+	pcall(function() taskFarm.toggle:Set(false) end)
+	saveLoop()
+	setStatus("Everything stopped.")
+	notify("Auto Play", "Everything stopped.", 3, "pause")
+end
 TabHome:Section({ Title = "Control" })
 TabHome:Button({
 	Title = "Stop everything",
@@ -3336,26 +3360,7 @@ TabHome:Button({
 			return
 		end
 		STATE.stopArmedAt = nil
-		pcall(function() appendfile("AE_AutoPlay_stops.txt", os.date("%Y-%m-%d %H:%M:%S") .. " Stop everything\n") end)
-		running, chOnly = false, false
-		story.enabled = false
-		chCfg.enabled = false -- else the Challenges toggle restarts the loop on the next rejoin
-		saveChallenge()
-		pcall(function() chToggle:Set(false) end)
-		eclCfg.enabled = false
-		saveEclipse()
-		pcall(function() eclToggle:Set(false) end)
-		raidCfg.act4, raidCfg.fragFarm, raidCfg.farm = false, false, false
-		saveRaid()
-		pcall(function() raidToggle:Set(false) end)
-		pcall(function() farmToggle:Set(false) end)
-		pcall(function() fragToggle:Set(false) end)
-		taskFarm.enabled = false
-		taskFarm.save()
-		pcall(function() taskFarm.toggle:Set(false) end)
-		saveLoop()
-		setStatus("Everything stopped.")
-		notify("Auto Play", "Everything stopped.", 3, "pause")
+		STATE.stopEverything("button")
 	end,
 })
 TabHome:Paragraph({
@@ -4003,6 +4008,135 @@ end)
 		end
 	end)
 end)()
+
+----------------------------------------------------------------------
+-- Discord remote: /link in Discord gives a key (server URL + code); the menu trades it for a secret token,
+-- then polls the server every 5 s (outgoing requests only): sends its status when it changed, runs the
+-- commands queued by /farm /task /rift /scrap /lobby. No key = never contacts any server.
+----------------------------------------------------------------------
+task.spawn(function() -- own function: the main chunk is at Luau's 200-local limit
+	local FILE = "AE_AutoPlay_remote.json"
+	local req = request or http_request or (syn and syn.request)
+	local cfg = {}
+	pcall(function() if isfile(FILE) then cfg = HttpService:JSONDecode(readfile(FILE)) end end)
+	local function save() pcall(function() writefile(FILE, HttpService:JSONEncode(cfg)) end) end
+	local function post(path, body)
+		if not req or not cfg.url then return nil end
+		local ok, r = pcall(req, { Url = cfg.url .. path, Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode(body) })
+		if not ok or type(r) ~= "table" then return nil end
+		local okj, data = pcall(function() return HttpService:JSONDecode(r.Body or "") end)
+		return r.StatusCode, okj and data or nil
+	end
+
+	TabWebhook:Section({ Title = "Discord remote (bot)" })
+	local para = TabWebhook:Paragraph({ Title = "Remote", Desc = "…", Icon = "radio" })
+	local function show(s) pcall(function() para:SetDesc(s) end) end
+	local function idle()
+		show(cfg.token and ("Linked to %s. /status, /farm, /task, /rift, /scrap, /lobby work from Discord."):format(cfg.url)
+			or "Not linked. In Discord: /link, then paste the key below.")
+	end
+	idle()
+	local key = ""
+	TabWebhook:Input({
+		Title = "Link key",
+		Desc = "From the bot's /link (valid 10 min).",
+		Placeholder = "https://…/link/ABCD2345",
+		Callback = function(v) key = v end,
+	})
+	TabWebhook:Button({
+		Title = "Link",
+		Icon = "link",
+		Callback = function()
+			local url, code = tostring(key):match("^%s*(https://[%w%.%-]+)/link/(%w+)%s*$")
+			if not url then return show("That's not a link key: run /link in Discord and paste the whole line.") end
+			task.spawn(function()
+				local old = cfg.url
+				cfg.url = url
+				show("Linking…")
+				local st, data = post("/api/link", { code = code, roblox_id = tostring(LP.UserId), roblox_name = LP.Name })
+				if st == 200 and data and data.token then
+					cfg.token = data.token
+					save()
+					notify("Discord remote", "Linked! Try /status in Discord.", 5, "link")
+					idle()
+				else
+					cfg.url = old
+					show("Link failed: " .. tostring(data and data.error or st or "no answer"))
+				end
+			end)
+		end,
+	})
+	TabWebhook:Button({
+		Title = "Unlink this PC",
+		Icon = "unlink",
+		Callback = function() cfg = {} save() idle() end,
+	})
+
+	local function status()
+		local ms = pk(Dependencies.MapState)
+		local p = type(ms) == "table" and ms.Parameters or {}
+		local pd = pk(Dependencies.PlayerData) or {}
+		local hour = workspace:GetServerTimeNow() // 3600 * 3600
+		return {
+			inGame = inGame(), mode = inGame() and (curGamemode() or p.Gamemode) or nil, map = inGame() and p.MapName or nil,
+			wave = inGame() and hookWave or nil, gt = inGame() and STATE.hookGT or nil,
+			farm = taskFarm.enabled == true, main = taskFarm.main, current = taskFarm.current,
+			rift = taskFarm.rift == true, riftWins = taskFarm.riftHour == hour and taskFarm.riftWins or 0,
+			scrap = taskFarm.scrap == true, scrapN = taskFarm.scrap and taskFarm.scrapCount() or nil,
+			gems = pd.ItemData and pd.ItemData.Gem and pd.ItemData.Gem.Amount or nil,
+			text = STATE.lastStatus, lastCmd = STATE.remoteLastCmd,
+		}
+	end
+	local function run(c)
+		local cmd, arg = c.cmd, c.arg
+		STATE.remoteLastCmd = ("%s%s (%s)"):format(cmd, arg and arg ~= "" and (" " .. arg) or "", os.date("%H:%M"))
+		notify("Discord", "Command: " .. STATE.remoteLastCmd, 4, "radio")
+		if cmd == "stop" then
+			STATE.stopEverything("Discord")
+		elseif cmd == "start" then
+			if not taskFarm.enabled then pcall(function() taskFarm.toggle:Set(true) end) end
+			if not taskFarm.enabled then -- the toggle didn't fire its callback
+				taskFarm.enabled, taskFarm.loadedTeam, story.enabled, running = true, nil, false, true
+			end
+			running = true
+			taskFarm.save()
+			saveLoop()
+			setStatus("Task Farm started from Discord.")
+		elseif cmd == "lobby" then
+			if inGame() then returnToLobby() end
+		elseif cmd == "task" and table.find({ "Halloween", "BossRush", "GemFarm", "Expedition", "ShinyFalcon" }, arg) then
+			taskFarm.main, taskFarm.rotate = arg, false
+			taskFarm.save()
+		elseif cmd == "rift" then
+			taskFarm.rift = arg == "on"
+			taskFarm.save()
+		elseif cmd == "scrap" then
+			taskFarm.scrap = arg == "on"
+			taskFarm.save()
+			pcall(function() taskFarm.scrapToggle:Set(taskFarm.scrap) end)
+		end
+	end
+	local lastSent, sentAt = nil, 0
+	while STATE.alive() do
+		if cfg.token and cfg.url then
+			local ok, enc = pcall(function() return HttpService:JSONEncode(status()) end)
+			local body = { token = cfg.token }
+			-- status only when it changed (D1 free tier: 100k writes/day), at least every 5 min
+			if ok and (enc ~= lastSent or os.clock() - sentAt > 300) then body.status = HttpService:JSONDecode(enc) end
+			local st, data = post("/api/poll", body)
+			if st == 200 and data then
+				if body.status then lastSent, sentAt = enc, os.clock() end
+				for _, c in ipairs(data.cmds or {}) do pcall(run, c) end
+			elseif st == 401 then
+				cfg.token = nil
+				save()
+				show("Unlinked from Discord (/unlink or linked again elsewhere). Run /link to link again.")
+			end
+		end
+		task.wait(5)
+	end
+end)
 
 pcall(function() TabHome:Select() end)
 notify("Anime Expedition Auto Play", "Menu loaded (Page Down to hide it).", 4, "rbxassetid://108022212299291")
