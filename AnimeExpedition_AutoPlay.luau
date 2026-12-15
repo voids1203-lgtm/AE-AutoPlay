@@ -3909,7 +3909,7 @@ end)
 	ReplicaClient.OnNew("CardSelectionPrompt", function(r)
 		task.spawn(function()
 			if not (gateOn and curGamemode() == "BossRush") then return end
-			task.wait(3) -- player's request: picking at once bugged the run
+			task.wait(1.5) -- player's request: picking at once bugged the run (3 s, then 1.5 s 2026-12-15)
 			-- the player may have picked by hand meanwhile: a 2nd answer to one prompt broke the run (23:20)
 			local answered = r.Data and type(r.Data.Responses) == "table" and next(r.Data.Responses) ~= nil
 			local active = true
@@ -3921,14 +3921,14 @@ end)
 	end)
 	-- "Skip & Fight Boss?" vote (VotePrompt): Continue = Response true. An instant answer broke the run
 	-- (2026-12-11), so like the cards: wait 3 s, and skip it if already answered / closed.
-	TabMacro:Toggle({ Title = "Continue instead of Boss Fight", Desc = "Answers the Skip & Fight Boss vote with Continue (after 3 s).",
+	TabMacro:Toggle({ Title = "Continue instead of Boss Fight", Desc = "Answers the Skip & Fight Boss vote with Continue (after 1.5 s).",
 		Value = mac.continueVote == true, Callback = function(on) mac.continueVote = on saveCfg() end })
 	ReplicaClient.OnNew("VotePrompt", function(r)
 		task.spawn(function()
 			if not (mac.continueVote and gateOn and curGamemode() == "BossRush") then return end
 			local p = r.Data and r.Data.Parameters
 			if type(p) == "table" and p.AcceptText and p.AcceptText ~= "Continue" then return end -- another vote
-			task.wait(3)
+			task.wait(1.5)
 			local answered = r.Data and type(r.Data.Responses) == "table" and next(r.Data.Responses) ~= nil
 			local active = true
 			pcall(function() active = ReplicaClient.IsActive(r) ~= false end)
