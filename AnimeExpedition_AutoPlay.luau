@@ -1419,7 +1419,9 @@ do
 				return
 			end
 			-- solo only: every open portal has other players -> wait for them to leave; not open yet -> wait a bit
-			if open or now() % 3600 < 60 then
+			-- the portals replicate a few seconds after joining the lobby: don't conclude "none" before 20 s (2026-12-15)
+			taskFarm.lobbySince = taskFarm.lobbySince or os.clock()
+			if open or now() % 3600 < 60 or os.clock() - taskFarm.lobbySince < 20 then
 				setStatus(open and "Task Farm: rift portals taken, waiting for an empty one…"
 					or "Task Farm: the rift is opening…")
 				task.wait(2)
