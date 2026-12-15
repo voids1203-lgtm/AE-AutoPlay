@@ -3326,9 +3326,17 @@ local summaryPara = TabHome:Paragraph({ Title = "Summary", Desc = "…", Icon = 
 TabHome:Section({ Title = "Control" })
 TabHome:Button({
 	Title = "Stop everything",
-	Desc = "Stops everything; nothing resumes on rejoin.",
+	Desc = "Click twice within 3 s. Stops everything; nothing resumes on rejoin.",
 	Icon = "octagon-x",
 	Callback = function()
+		-- the Task Farm got stopped twice with no one at the PC (2026-12-14/15): confirm, and log every stop
+		if os.clock() - (STATE.stopArmedAt or -99) > 3 then
+			STATE.stopArmedAt = os.clock()
+			notify("Auto Play", "Click Stop everything again within 3 s to stop.", 3, "octagon-x")
+			return
+		end
+		STATE.stopArmedAt = nil
+		pcall(function() appendfile("AE_AutoPlay_stops.txt", os.date("%Y-%m-%d %H:%M:%S") .. " Stop everything\n") end)
 		running, chOnly = false, false
 		story.enabled = false
 		chCfg.enabled = false -- else the Challenges toggle restarts the loop on the next rejoin
