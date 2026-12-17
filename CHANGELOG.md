@@ -1,5 +1,17 @@
 # Update logs
 
+## v1.2 — 2026-12-17
+**Retiré (mis de côté pour l'instant)**
+- Onglets Raid, Other mode, Challenges, Units et Summon. Leurs automatisations restent coupées.
+
+**Changé**
+- Macro est maintenant dans Task Farm, et sa section Play passe en premier.
+- Home : plus de Tip ni de boîte « Control », le bouton Stop everything est direct.
+- Tasks : « Refresh teams & presets » descend tout en bas.
+
+**Corrigé**
+- Settings > Menu size : le menu ne scintille plus, la taille s'applique quand on relâche la souris.
+
 ## v1.1 — 2026-12-15
 **Ajouté**
 - Commande Discord `/resume` : résumé de la session Task Farm (runs, wins, durée, XP joueur, gems, gold, modes) et tous les drops, triés par rareté. Compte depuis le lancement de la Task Farm.

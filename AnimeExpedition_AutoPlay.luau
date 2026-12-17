@@ -16,7 +16,7 @@ local STATE = STATE or {
 	alive = function() return true end,
 	connect = function(signal, fn) return signal:Connect(fn) end,
 }
-STATE.version = "1.1" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
+STATE.version = "1.2" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
 STATE.refreshLists = {} -- dropdowns filled from the player's own teams/presets (PlayerData can arrive late)
 
 ----------------------------------------------------------------------
@@ -417,18 +417,20 @@ local function boxedTab(tab)
 end
 local function newTab(sec, o) return boxedTab(sec:Tab(o)) end
 local TabHome = newTab(Window, { Title = "Home", Icon = "house" }) -- alone at the top, outside the groups
--- Sidebar groups: play / task farm / team / tools
+-- Sidebar groups: play / task farm / tools
 local SecPlay = Window:Section({ Title = "Play", Icon = "gamepad-2", Opened = true })
 local SecTask = Window:Section({ Title = "Task Farm", Icon = "list-checks", Opened = true })
-local SecTeam = Window:Section({ Title = "Team", Icon = "users", Opened = true })
 local SecTools = Window:Section({ Title = "Tools", Icon = "wrench", Opened = true })
+-- Hidden for now (player's choice 2026-12-17): Challenges, Raid, Other mode, Units, Summon. Their code stays;
+-- their tab is a sink that swallows every UI call (to bring one back: newTab(SecPlay, {...}) again).
+STATE.hiddenTab = setmetatable({}, { __index = function() return function() return STATE.hiddenTab end end })
 local TabStory = newTab(SecPlay, { Title = "Story", Icon = "book-open" })
-local TabChallenge = newTab(SecPlay, { Title = "Challenges", Icon = "swords" })
+local TabChallenge = STATE.hiddenTab
 local TabEclipse = newTab(SecPlay, { Title = "Eclipse", Icon = "sun" })
-local TabRaid = newTab(SecPlay, { Title = "Raid", Icon = "skull" })
-local TabPlay = newTab(SecPlay, { Title = "Other mode", Icon = "play" })
-local TabUnits = newTab(SecTeam, { Title = "Units", Icon = "shield" })
-local TabSummon = newTab(SecTeam, { Title = "Summon", Icon = "sparkles" })
+local TabRaid = STATE.hiddenTab
+local TabPlay = STATE.hiddenTab
+local TabUnits = STATE.hiddenTab
+local TabSummon = STATE.hiddenTab
 local TabWebhook = newTab(SecTools, { Title = "Discord", Icon = "send" })
 local TabSettings = newTab(SecTools, { Title = "Settings", Icon = "settings" })
 local TabManual = TabPlay -- manual buttons live under the free-mode settings
@@ -3200,7 +3202,19 @@ TabSettings:Slider({
 	Title = "Menu size",
 	Value = { Min = 60, Max = 140, Default = 100 },
 	Step = 5,
-	Callback = function(v) pcall(function() Window:SetUIScale(v / 100) end) end,
+	Callback = function(v)
+		-- the slider sits inside the window it scales: scaling while dragging moves it under the mouse and the
+		-- menu flickered small/big (2026-12-17) -> apply once, when the mouse button is released
+		STATE.uiScaleWant = v / 100
+		if STATE.uiScaleWaiting then return end
+		STATE.uiScaleWaiting = true
+		task.spawn(function()
+			local UIS = game:GetService("UserInputService")
+			repeat task.wait(0.1) until not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+			STATE.uiScaleWaiting = false
+			pcall(function() Window:SetUIScale(STATE.uiScaleWant) end)
+		end)
+	end,
 })
 
 TabSettings:Button({
@@ -3223,11 +3237,6 @@ do
 	local Tab = SecTask:Tab({ Title = "Tasks", Icon = "list-checks" })
 	local st = Tab:Paragraph({ Title = "Status", Desc = "…", Icon = "activity" })
 	local function refreshAll() for _, f in ipairs(STATE.refreshLists) do pcall(f) end end
-	Tab:Button({
-		Title = "Refresh teams & presets",
-		Icon = "refresh-cw",
-		Callback = refreshAll,
-	})
 	task.spawn(function() -- once PlayerData has loaded
 		for _ = 1, 60 do
 			local pd = pk(Dependencies.PlayerData)
@@ -3295,7 +3304,7 @@ do
 	-- one collapsed box per task: title only until opened
 	local INFO = {
 		Halloween = { "Halloween", "ghost" },
-		BossRush = { "Boss Rush", "swords", "Plays the macro from Tools > Macro: gates, Dark cards, boss abilities, restarts a stuck run." },
+		BossRush = { "Boss Rush", "swords", "Plays the macro from Task Farm > Macro: gates, cards, boss abilities, restarts a stuck run." },
 		GemFarm = { "Gem farm", "gem", "Kings Tomb Mastery, Act 1 Hard, with the game's Auto Play." },
 		Expedition = { "Expedition", "map", "Units on the payload, re-placed after each move, always Continue." },
 		Rift = { "Rift", "zap", "xx:00 → xx:15, solo, 2 wins max." },
@@ -3315,7 +3324,7 @@ do
 		if name == "Expedition" then
 			taskFarm.scrapToggle = S:Toggle({
 				Title = "Scrap quest (350 Mechanical Scrap)",
-				Desc = "Its own task: only Expedition East Town diff 3 (no rift, no main farm) until 350 (Scholar's Trial), then off by itself.",
+				Desc = "Only East Town diff 3 (no rift) until 350, then turns itself off.",
 				Value = taskFarm.scrap == true,
 				Callback = function(on) taskFarm.scrap = on taskFarm.save() end,
 			})
@@ -3360,6 +3369,8 @@ do
 			})
 		end
 	end
+	-- rarely needed (lists fill themselves once your data has loaded): at the bottom, out of the way
+	Tab:Button({ Title = "Refresh teams & presets", Desc = "Only if a team you just made is missing.", Icon = "refresh-cw", Callback = refreshAll })
 	task.spawn(function()
 		while STATE.alive() do
 			pcall(function()
@@ -3402,7 +3413,6 @@ STATE.stopEverything = function(src)
 	setStatus("Everything stopped.")
 	notify("Auto Play", "Everything stopped.", 3, "pause")
 end
-TabHome:Section({ Title = "Control" })
 TabHome:Button({
 	Title = "Stop everything",
 	Desc = "Click twice within 3 s. Stops everything; nothing resumes on rejoin.",
@@ -3419,11 +3429,6 @@ TabHome:Button({
 	end,
 })
 TabHome:Paragraph({ Title = "Version v" .. STATE.version, Desc = "Update logs: CHANGELOG.md on the GitHub repo (and posted on Discord).", Icon = "tag" })
-TabHome:Paragraph({
-	Title = "Tip",
-	Desc = "Page Down hides / shows the menu. To start: Story tab, Task Farm, or Other mode for other modes.",
-	Icon = "keyboard",
-})
 task.spawn(function()
 	while STATE.alive() do
 		pcall(function()
@@ -3435,13 +3440,9 @@ task.spawn(function()
 			else
 				lines[#lines + 1] = "Story: " .. (story.stuck and "stuck (team too weak)" or "OFF")
 			end
-			local skipped = 0
-			for _, n in pairs(chCfg.fails or {}) do if n >= CHALLENGE_MAX_FAILS then skipped += 1 end end
-			lines[#lines + 1] = ("Challenges: %s  •  skipped: %d"):format(onOff(chCfg.enabled), skipped)
+			-- Challenges / Raid / Summon are hidden for now: not listed
 			lines[#lines + 1] = ("Eclipse: %s  •  souls %d / %d"):format(onOff(eclCfg.enabled), eclipseSouls(), eclCfg.target)
-			lines[#lines + 1] = ("Raid farm: %s (%s)  •  Act 4: %s  •  fragment farm: %s  •  fragments %d"):format(onOff(raidCfg.farm),
-				raidCfg.farmAct == 0 and "rotation" or ("Act %d"):format(raidCfg.farmAct), onOff(raidCfg.act4), onOff(raidCfg.fragFarm), fragments())
-			lines[#lines + 1] = ("Summon: %s  •  Discord: %s"):format(onOff(summonCfg.enabled), onOff(hookCfg.enabled and hookCfg.url ~= ""))
+			lines[#lines + 1] = ("Discord webhook: %s"):format(onOff(hookCfg.enabled and hookCfg.url ~= ""))
 			summaryPara:SetDesc(table.concat(lines, "\n"))
 		end)
 		task.wait(2)
@@ -3455,7 +3456,7 @@ end)
 -- until yen drops. Unit ids differ between runs: an id argument is stored as "n-th unit placed".
 ----------------------------------------------------------------------
 ;(function() -- own function: the main chunk is at Luau's 200-registers limit
-	local TabMacro = newTab(SecTools, { Title = "Macro", Icon = "disc" })
+	local TabMacro = newTab(SecTask, { Title = "Macro", Icon = "disc" })
 	local DIR = "AE_Macros"
 	pcall(function() if not isfolder(DIR) then makefolder(DIR) end end)
 	local SKIP = { CollectPickup = true, Response = true, Reroll = true }
@@ -3815,7 +3816,18 @@ end)
 	TabMacro:Paragraph({ Title = "How it works", Icon = "info",
 		Desc = "Record: turn on, play a match by hand, saved at the end. Play: replays the chosen macro every run." })
 	st = TabMacro:Paragraph({ Title = "Status", Desc = "Idle.", Icon = "activity" })
-	TabMacro:Section({ Title = "Record" })
+	TabMacro:Section({ Title = "Play" })
+	macroDd = TabMacro:Dropdown({ Title = "Macro", Values = list(), Value = mac.sel,
+		Callback = function(v) mac.sel = v saveCfg() pcall(function() macroDd:Close() end) end })
+	TabMacro:Button({ Title = "Refresh the list", Icon = "refresh-cw", Callback = function() macroDd:Refresh(list()) end })
+	playToggle = TabMacro:Toggle({ Title = "Play the macro", Desc = "Turn off the game's Auto Play for a pure replay.", Value = mac.play,
+		Callback = function(on)
+			mac.play = on
+			saveCfg()
+			if on then mac.rec = false pcall(function() recToggle:Set(false) end) end
+			setSt(on and ("Waiting for a run start to play '%s'…"):format(tostring(mac.sel)) or "Idle.")
+		end })
+	TabMacro:Section({ Title = "Record & share" })
 	TabMacro:Input({ Title = "Macro name", Value = mac.name, Placeholder = "boss rush",
 		Callback = function(v) if v and v ~= "" then mac.name = v saveCfg() end end })
 	recToggle = TabMacro:Toggle({ Title = "Record the next match", Value = mac.rec,
@@ -3825,10 +3837,6 @@ end)
 			if on then mac.play = false pcall(function() playToggle:Set(false) end) setSt("Waiting for a match start to record…")
 			elseif mac.events then mac.events = nil setSt("Recording cancelled.") end
 		end })
-	TabMacro:Section({ Title = "Play" })
-	macroDd = TabMacro:Dropdown({ Title = "Macro", Values = list(), Value = mac.sel,
-		Callback = function(v) mac.sel = v saveCfg() pcall(function() macroDd:Close() end) end })
-	TabMacro:Button({ Title = "Refresh the list", Icon = "refresh-cw", Callback = function() macroDd:Refresh(list()) end })
 	-- delete: two clicks within 5 s, the file can't be recovered
 	local delAsk = 0
 	TabMacro:Button({ Title = "Delete the macro", Desc = "Deletes the chosen macro (click twice to confirm).", Icon = "trash-2",
@@ -3865,13 +3873,6 @@ end)
 			pcall(function() macroDd:Refresh(list()) end)
 			notify("Macro", ("Imported '%s' (%d actions)."):format(mac.name, #d.events), 5, "download")
 		end })
-	playToggle = TabMacro:Toggle({ Title = "Play the macro", Desc = "Turn off the game's Auto Play for a pure replay.", Value = mac.play,
-		Callback = function(on)
-			mac.play = on
-			saveCfg()
-			if on then mac.rec = false pcall(function() recToggle:Set(false) end) end
-			setSt(on and ("Waiting for a run start to play '%s'…"):format(tostring(mac.sel)) or "Idle.")
-		end })
 	taskFarm.macro = mac -- Task Farm (Boss Rush) drives it
 
 	-- Boss Rush: walk into the next gate whenever the player is back on the main map.
@@ -3885,7 +3886,7 @@ end)
 	taskFarm.bossRushOn = function()
 		gateOn, mac.gates = true, true
 		if mac.sel and not mac.play then mac.play = true saveCfg() end
-		if not mac.sel then setSt("Task Farm: choose a macro to play in Tools > Macro") end
+		if not mac.sel then setSt("Task Farm: choose a macro to play in Task Farm > Macro") end
 	end
 	-- boss fight: use every unlocked ability of my units (the recorded ones used a run-only unit id).
 	-- Fired every 3 s: the server ignores it while on cooldown.
@@ -4197,6 +4198,8 @@ task.spawn(function() -- own function: the main chunk is at Luau's 200-local lim
 	end
 end)
 
+-- hidden tabs can't be turned off by the player: their automations stay off (a saved "on" must not run unseen)
+chCfg.enabled, summonCfg.enabled, raidCfg.farm, raidCfg.fragFarm, raidCfg.act4 = false, false, false, false, false
 pcall(function() TabHome:Select() end)
 notify("Anime Expedition Auto Play", "Menu loaded (Page Down to hide it).", 4, "rbxassetid://108022212299291")
 setStatus(running and "Loop resumed after the rejoin." or "Idle.")
