@@ -16,7 +16,7 @@ local STATE = STATE or {
 	alive = function() return true end,
 	connect = function(signal, fn) return signal:Connect(fn) end,
 }
-STATE.version = "1.2" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
+STATE.version = "1.3" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
 STATE.refreshLists = {} -- dropdowns filled from the player's own teams/presets (PlayerData can arrive late)
 
 ----------------------------------------------------------------------
@@ -1181,6 +1181,18 @@ do
 		-- PlayerData, not Shared.SelectedAutoPlayPreset: that one stayed stale after a switch (seen 2026-12-10)
 		if t.preset and preset and pd.AutoPlayData.SelectedPresetIndex ~= preset then
 			pcall(function() Actions.AutoPlay_SelectPreset(preset) end)
+		end
+		-- trait slot per task (player's rule: Ulquiorra Unbound for the rift, Primordial for Halloween):
+		-- t.trait = "<unitId>|<Trait>"; the game's free "Swap Trait Slots" (lobby only) when it's the sub-trait
+		local tid, want = tostring(t.trait or ""):match("^(.+)|(.+)$")
+		local tu = tid and not inGame() and (pd.UnitData or {})[tid]
+		if type(tu) == "table" and tu.Trait ~= want and tu.SubTrait == want then
+			pcall(function()
+				local r = Nodes.UNIT_SWAP_TRAIT:Request(tid)
+				r:Timeout(10)
+				r:Wait()
+			end)
+			task.wait(1)
 		end
 		if t.team and not inGame() and taskFarm.loadedTeam ~= t.team then
 			local team = indexByName(pd.TeamData, t.team, "Team")
@@ -3360,6 +3372,46 @@ do
 					pcall(function() dd:Close() end)
 				end,
 			})
+		end
+		if name == "Halloween" or name == "Rift" then
+			-- units with 2 traits: which one is active for this task (swapped in the lobby, free)
+			local function traitChoices()
+				local pd, vals, map = pk(Dependencies.PlayerData) or {}, { "No change" }, {}
+				for id, u in pairs(pd.UnitData or {}) do
+					if type(u) == "table" and u.Trait and u.SubTrait then
+						local info = UnitsInfo[u.Asset]
+						local nm = info and info.DisplayName or tostring(u.Asset)
+						for _, tr in ipairs({ u.Trait, u.SubTrait }) do
+							local label = ("%s: %s"):format(nm, tr)
+							vals[#vals + 1], map[label] = label, id .. "|" .. tr
+						end
+					end
+				end
+				table.sort(vals, function(a, b) return a == "No change" or (b ~= "No change" and a < b) end)
+				return vals, map
+			end
+			local function labelOf(v, map)
+				for l, x in pairs(map) do if x == v then return l end end
+				return "No change"
+			end
+			local vals, map = traitChoices()
+			local tdd
+			tdd = S:Dropdown({
+				Title = "Active trait",
+				Desc = "For a unit with 2 traits: the one to use here (swapped in the lobby, free).",
+				Values = vals,
+				Value = labelOf(taskFarm.tasks[name].trait, map),
+				Callback = function(v)
+					taskFarm.tasks[name].trait = map[v] -- nil = no change
+					taskFarm.save()
+					pcall(function() tdd:Close() end)
+				end,
+			})
+			table.insert(STATE.refreshLists, function()
+				vals, map = traitChoices()
+				tdd:Refresh(vals)
+				tdd:Select(labelOf(taskFarm.tasks[name].trait, map))
+			end)
 		end
 		if name == "Halloween" then
 			S:Toggle({

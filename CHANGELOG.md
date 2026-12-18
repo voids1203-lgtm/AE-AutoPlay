@@ -1,5 +1,9 @@
 # Update logs
 
+## v1.3 — 2026-12-18
+**Ajouté**
+- Tasks > Halloween et Rift : option « Active trait ». Pour une unit à 2 traits, choisit lequel est actif pour la tâche. Le menu fait le swap gratuit du jeu au lobby (ex. Ulquiorra Primordial en Halloween, Unbound en Rift).
+
 ## v1.2 — 2026-12-17
 **Retiré (mis de côté pour l'instant)**
 - Onglets Raid, Other mode, Challenges, Units et Summon. Leurs automatisations restent coupées.
