@@ -16,7 +16,7 @@ local STATE = STATE or {
 	alive = function() return true end,
 	connect = function(signal, fn) return signal:Connect(fn) end,
 }
-STATE.version = "1.3" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
+STATE.version = "1.4" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
 STATE.refreshLists = {} -- dropdowns filled from the player's own teams/presets (PlayerData can arrive late)
 
 ----------------------------------------------------------------------
@@ -421,11 +421,11 @@ local TabHome = newTab(Window, { Title = "Home", Icon = "house" }) -- alone at t
 local SecPlay = Window:Section({ Title = "Play", Icon = "gamepad-2", Opened = true })
 local SecTask = Window:Section({ Title = "Task Farm", Icon = "list-checks", Opened = true })
 local SecTools = Window:Section({ Title = "Tools", Icon = "wrench", Opened = true })
--- Hidden for now (player's choice 2026-12-17): Challenges, Raid, Other mode, Units, Summon. Their code stays;
+-- Hidden for now (player's choice 2026-12-17; Challenges back 2026-12-18): Raid, Other mode, Units, Summon. Their code stays;
 -- their tab is a sink that swallows every UI call (to bring one back: newTab(SecPlay, {...}) again).
 STATE.hiddenTab = setmetatable({}, { __index = function() return function() return STATE.hiddenTab end end })
 local TabStory = newTab(SecPlay, { Title = "Story", Icon = "book-open" })
-local TabChallenge = STATE.hiddenTab
+local TabChallenge = newTab(SecPlay, { Title = "Challenges", Icon = "swords" })
 local TabEclipse = newTab(SecPlay, { Title = "Eclipse", Icon = "sun" })
 local TabRaid = STATE.hiddenTab
 local TabPlay = STATE.hiddenTab
@@ -544,16 +544,18 @@ local trySummon -- set by the Summon tab; returns true while it is busy in the l
 local ChallengeInfo = require(RS.Shared.Information.ChallengeInfo)
 local HttpService = game:GetService("HttpService")
 local CHALLENGE_FILE = "AE_AutoPlay_challenge.json"
-local CHALLENGE_TYPES = { "Regular", "Daily", "Weekly" }
+local CHALLENGE_TYPES = { "Daily", "Weekly", "Regular" } -- priority order (player's rule)
 local CHALLENGE_MAX_FAILS = 2 -- per challenge and reset window, then skip it
 local chToggle -- the Challenges tab toggle (the Accueil stop button turns it off)
-local chCfg = { enabled = false, types = { Regular = true, Daily = true, Weekly = true }, fails = {} }
+-- regular = which Regular challenges (#1-#3, new ones every 30 min) to play; string keys (JSON)
+local chCfg = { enabled = false, types = { Regular = true, Daily = true, Weekly = true }, regular = { ["1"] = true, ["2"] = true, ["3"] = true }, fails = {} }
 pcall(function()
 	if isfile(CHALLENGE_FILE) then
 		for k, v in pairs(HttpService:JSONDecode(readfile(CHALLENGE_FILE))) do chCfg[k] = v end
 	end
 end)
 if type(chCfg.fails) ~= "table" then chCfg.fails = {} end
+if type(chCfg.regular) ~= "table" then chCfg.regular = {} end
 local function saveChallenge()
 	pcall(function() writefile(CHALLENGE_FILE, HttpService:JSONEncode(chCfg)) end)
 end
@@ -565,15 +567,22 @@ local function failKey(cType, idx)
 	return cType .. ":" .. idx .. ":" .. ChallengeInfo:GetResetKey(serverNow(), cType)
 end
 -- next challenge the player can still clear, using the game's own availability rules
-local function nextChallenge()
-	if not chCfg.enabled then return nil end
+-- force: asked by the Task Farm (its own "challenges" option) even when the standalone toggle is off
+local function nextChallenge(force)
+	if not (chCfg.enabled or force) then return nil end
 	local cd = pk(Dependencies.ChallengeData)
 	local pd = pk(Dependencies.PlayerData)
 	local hist = pd and pd.ChallengeData or {}
 	if type(cd) ~= "table" then return nil end
 	for _, cType in ipairs(CHALLENGE_TYPES) do
 		if chCfg.types[cType] and type(cd[cType]) == "table" then
-			for idx, c in pairs(cd[cType]) do
+			local idxs = {}
+			for idx in pairs(cd[cType]) do
+				if cType ~= "Regular" or chCfg.regular[tostring(idx)] ~= false then idxs[#idxs + 1] = idx end
+			end
+			table.sort(idxs, function(a, b) return tonumber(a) < tonumber(b) end)
+			for _, idx in ipairs(idxs) do
+				local c = cd[cType][idx]
 				local ok, avail = pcall(function()
 					return ChallengeInfo:IsChallengeAvailable(
 						(hist.ClearHistory or {})[cType] or {},
@@ -989,8 +998,10 @@ local taskFarm = {
 		Rift = {},
 		-- no preset: the script places the units itself
 		Expedition = { map = "SchoolGroundsExpedition", diff = 3 },
-		-- Boss Rush: team here; gates, cards, abilities and the macro come from Tools > Macro
+		-- Boss Rush: team here; gates, cards, abilities and the macro come from Task Farm > Macro
 		BossRush = {},
+		-- challenges ticked in Tasks > Challenges, as soon as one is available (taskFarm.challenges)
+		Challenge = {},
 		-- Gem farm: Kings Tomb Mastery Act 1 Hard with the game's auto play (team + preset picked in the menu)
 		GemFarm = {},
 		-- Shiny Falcon hunt: Eclipse runs (right card) until 150 souls, trade + new quest at Broken Falcon (Story RedLake)
@@ -1018,7 +1029,7 @@ do
 	end)
 	function taskFarm.save()
 		local snap = {}
-		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg", "riftSkipHour", "rotate", "rotation", "scrap" }) do snap[k] = taskFarm[k] end
+		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg", "riftSkipHour", "rotate", "rotation", "scrap", "challenges" }) do snap[k] = taskFarm[k] end
 		pcall(function() writefile(FILE, HttpService:JSONEncode(snap)) end)
 	end
 	local function now() return workspace:GetServerTimeNow() end
@@ -1058,6 +1069,9 @@ do
 			notify("Scrap quest", ("%d / %d Mechanical Scrap: done, back to the main farm."):format(n, SCRAP_GOAL), 15, "check")
 		end
 		return false
+	end
+	function taskFarm.challengeNext()
+		return taskFarm.challenges and nextChallenge(true) or nil
 	end
 	function taskFarm.mainNow()
 		if taskFarm.scrapDue() then return "Expedition" end
@@ -1311,6 +1325,14 @@ do
 			waitFor(function() return not inGame() end, 15)
 			return true
 		end
+		-- player's rule: a ticked challenge as soon as it's available (not out of a rift: its entries are counted)
+		if gm ~= "Challenge" and gm ~= "Rift" and taskFarm.challengeNext() and getResult() == nil then
+			setStatus("Task Farm: a challenge is available → back to lobby")
+			saveLoop()
+			returnToLobby()
+			waitFor(function() return not inGame() end, 15)
+			return true
+		end
 		if gm == "Expedition" then
 			-- the rift comes first (2 wins/hour), as for Halloween
 			if taskFarm.riftDue() and getResult() == nil then
@@ -1339,11 +1361,11 @@ do
 			return
 		end
 		setExpUpgrade(false)
-		useTask(gm == "Rift" and "Rift" or FARM_OF[gm] or taskFarm.mainNow())
+		useTask((gm == "Rift" or gm == "Challenge") and gm or FARM_OF[gm] or taskFarm.mainNow())
 		if not autoplayOn() then pcall(function() Actions.SetAutoPlayEnabled(true) end) end
 		local ready = autoplayOn() and (gm ~= "SoulFurnace" or ensureForge())
 		-- not in a rift: a restart there used up one of the 2 hourly entries (12:00: Count 2 after 1 win)
-		if ready and not restarted and gm ~= "Rift" and getResult() == nil then
+		if ready and not restarted and gm ~= "Rift" and gm ~= "Challenge" and getResult() == nil then
 			restarted = true
 			setStatus("Task Farm: auto play ready → restarting the match")
 			pcall(function() Actions.GameRestart(true) end)
@@ -1378,8 +1400,18 @@ do
 			leave = taskFarm.riftLeft() <= 0 or now() % 3600 >= 15 * 60 -- closed at xx:15: no replay possible
 			setStatus(("Task Farm: rift %s (wins %d/%d, losses %d) → %s"):format(res.Victory and "won" or "lost",
 				taskFarm.riftWins, RIFT_WINS, taskFarm.riftLosses, leave and "lobby" or "replaying"))
+		elseif res.Gamemode == "Challenge" then
+			local c = currentChallenge
+			if not res.Victory and c then -- lost twice: skipped until its reset
+				local k = failKey(c.ChallengeType, c.ChallengeIndex)
+				chCfg.fails[k] = (chCfg.fails[k] or 0) + 1
+				saveChallenge()
+			end
+			currentChallenge = nil
+			leave = true -- the lobby picks the next challenge, or the farm
+			setStatus(("Task Farm: challenge %s → lobby"):format(res.Victory and "cleared" or "lost"))
 		else
-			leave = taskFarm.riftDue() or taskFarm.wrongFarm(res.Gamemode)
+			leave = taskFarm.riftDue() or taskFarm.wrongFarm(res.Gamemode) or taskFarm.challengeNext() ~= nil
 				-- Eclipse: enough souls, or the eclipse moved to another map (every 30 min); Story = the NPC visit
 				or (res.Gamemode == "EclipseEvent" and (eclipseSouls() >= eclCfg.target or eclipseMap() ~= res.MapName))
 				or (res.Gamemode == "Story" and taskFarm.mainNow() == "ShinyFalcon")
@@ -1447,6 +1479,16 @@ do
 			taskFarm.riftSkipHour = hourStart()
 			taskFarm.save()
 			setStatus("Task Farm: no rift portal this hour → main farm")
+		end
+		local ch = taskFarm.challengeNext()
+		if ch then
+			useTask("Challenge")
+			currentChallenge = ch
+			saveLoop()
+			setStatus(("Task Farm: challenge %s #%d (%s %s)…"):format(ch.ChallengeType, ch.ChallengeIndex, ch.MapName, ch.ActName))
+			launchQueue(ch)
+			waitFor(function() return inGame() or queued() end, 20)
+			return
 		end
 		local main = taskFarm.mainNow()
 		useTask(main)
@@ -2265,13 +2307,43 @@ end)
 -- Challenges tab
 ----------------------------------------------------------------------
 local chStatus = TabChallenge:Paragraph({
-	Title = "Auto challenges",
-	Desc = "Plays every available challenge, then resumes the Story.",
+	Title = "Challenges",
+	Desc = "…",
 	Icon = "swords",
 })
+-- Daily / Weekly / Regular (+ #1-#3) check boxes, shown here and in Tasks > Challenges, kept in sync
+STATE.chToggles, STATE.regularSubs = {}, {}
+function STATE.showRegular()
+	for _, e in ipairs(STATE.regularSubs) do pcall(function() e.ElementFrame.Visible = chCfg.types.Regular ~= false end) end
+end
+function STATE.challengeChecks(S)
+	local function add(key, title, get, set, desc)
+		local list = STATE.chToggles[key] or {}
+		STATE.chToggles[key] = list
+		local el
+		el = S:Toggle({ Title = title, Desc = desc, Value = get(), Callback = function(on)
+			if on == get() then return end
+			set(on)
+			saveChallenge()
+			for _, o in ipairs(list) do if o ~= el then pcall(function() o:Set(on) end) end end
+			if key == "Regular" then STATE.showRegular() end
+		end })
+		list[#list + 1] = el
+		return el
+	end
+	for _, cType in ipairs(CHALLENGE_TYPES) do
+		add(cType, cType, function() return chCfg.types[cType] ~= false end, function(on) chCfg.types[cType] = on end,
+			cType == "Regular" and "New ones every 30 min: choose which below." or nil)
+	end
+	for i = 1, 3 do
+		STATE.regularSubs[#STATE.regularSubs + 1] = add("R" .. i, ("   Regular #%d"):format(i),
+			function() return chCfg.regular[tostring(i)] ~= false end, function(on) chCfg.regular[tostring(i)] = on end)
+	end
+	STATE.showRegular()
+end
 chToggle = TabChallenge:Toggle({
-	Title = "Enable challenges",
-	Desc = "Also starts the loop if it's off.",
+	Title = "Play challenges (without the Task Farm)",
+	Desc = "Plays the ones ticked below, then goes back to the Story. With the Task Farm: Tasks > Challenges.",
 	Icon = "power",
 	Value = chCfg.enabled,
 	Callback = function(on)
@@ -2284,14 +2356,8 @@ chToggle = TabChallenge:Toggle({
 		end
 	end,
 })
-TabChallenge:Section({ Title = "Types to play" })
-for _, cType in ipairs(CHALLENGE_TYPES) do
-	TabChallenge:Toggle({
-		Title = cType,
-		Value = chCfg.types[cType] ~= false,
-		Callback = function(on) chCfg.types[cType] = on; saveChallenge() end,
-	})
-end
+TabChallenge:Section({ Title = "Which challenges", Icon = "list-checks" })
+STATE.challengeChecks(TabChallenge)
 TabChallenge:Button({
 	Title = "Retry skipped challenges",
 	Desc = ("A challenge lost %d times is skipped until its reset."):format(CHALLENGE_MAX_FAILS),
@@ -2312,8 +2378,11 @@ task.spawn(function()
 							(hist.DailyClearHistory or {})[cType] or {}, cType, tonumber(idx), serverNow())
 					end)
 					local skipped = (chCfg.fails[failKey(cType, idx)] or 0) >= CHALLENGE_MAX_FAILS
-					local state = skipped and "skipped" or (ok and avail and "dispo") or (why == "DailyLimit" and "daily limit") or "fait"
-					lines[#lines + 1] = ("%s #%s  %s %s  -  %s"):format(cType, tostring(idx), tostring(c.MapName), tostring(c.ActName), state)
+					local off = chCfg.types[cType] == false or (cType == "Regular" and chCfg.regular[tostring(idx)] == false)
+					local state = off and "not ticked" or skipped and "skipped (lost twice)" or (ok and avail and "to do")
+						or (why == "DailyLimit" and "daily limit") or "done"
+					local okN, mapName = pcall(function() return Maps:GetMapDisplayName(c.MapName) end)
+					lines[#lines + 1] = ("%s #%s  •  %s %s  →  %s"):format(cType, tostring(idx), okN and mapName or tostring(c.MapName), tostring(c.ActName), state)
 				end
 			end
 			chStatus:SetDesc(#lines > 0 and table.concat(lines, "\n") or "No challenge data (go through the lobby once).")
@@ -3320,12 +3389,21 @@ do
 		GemFarm = { "Gem farm", "gem", "Kings Tomb Mastery, Act 1 Hard, with the game's Auto Play." },
 		Expedition = { "Expedition", "map", "Units on the payload, re-placed after each move, always Continue." },
 		Rift = { "Rift", "zap", "xx:00 → xx:15, solo, 2 wins max." },
+		Challenge = { "Challenges", "swords", "The ticked ones, as soon as they're available (leaves the farm for them), then back to the farm. Status: Challenges tab." },
 		ShinyFalcon = { "Shiny Falcon", "sparkles", "Eclipse (right card) to 150 souls, trade at Broken Falcon, new quest, until a Shiny Falcon. Trade item: Eclipse tab." },
 	}
-	for _, name in ipairs({ "Halloween", "BossRush", "GemFarm", "Expedition", "ShinyFalcon", "Rift" }) do
+	for _, name in ipairs({ "Halloween", "BossRush", "GemFarm", "Expedition", "ShinyFalcon", "Rift", "Challenge" }) do
 		local info = INFO[name]
 		local S = Tab:Section({ Title = info[1], Icon = info[2], Box = true, BoxBorder = true, Opened = false })
 		if info[3] then S:Paragraph({ Title = info[3] }) end
+		if name == "Challenge" then
+			S:Toggle({
+				Title = "Do challenges as soon as possible",
+				Value = taskFarm.challenges == true,
+				Callback = function(on) taskFarm.challenges = on taskFarm.save() end,
+			})
+			STATE.challengeChecks(S)
+		end
 		if name == "Rift" then
 			S:Toggle({
 				Title = "Do the rift",
@@ -3492,7 +3570,8 @@ task.spawn(function()
 			else
 				lines[#lines + 1] = "Story: " .. (story.stuck and "stuck (team too weak)" or "OFF")
 			end
-			-- Challenges / Raid / Summon are hidden for now: not listed
+			-- Raid / Summon are hidden for now: not listed
+			lines[#lines + 1] = ("Challenges: %s"):format(taskFarm.challenges and "ON (Task Farm)" or onOff(chCfg.enabled))
 			lines[#lines + 1] = ("Eclipse: %s  •  souls %d / %d"):format(onOff(eclCfg.enabled), eclipseSouls(), eclCfg.target)
 			lines[#lines + 1] = ("Discord webhook: %s"):format(onOff(hookCfg.enabled and hookCfg.url ~= ""))
 			summaryPara:SetDesc(table.concat(lines, "\n"))
@@ -4251,7 +4330,7 @@ task.spawn(function() -- own function: the main chunk is at Luau's 200-local lim
 end)
 
 -- hidden tabs can't be turned off by the player: their automations stay off (a saved "on" must not run unseen)
-chCfg.enabled, summonCfg.enabled, raidCfg.farm, raidCfg.fragFarm, raidCfg.act4 = false, false, false, false, false
+summonCfg.enabled, raidCfg.farm, raidCfg.fragFarm, raidCfg.act4 = false, false, false, false
 pcall(function() TabHome:Select() end)
 notify("Anime Expedition Auto Play", "Menu loaded (Page Down to hide it).", 4, "rbxassetid://108022212299291")
 setStatus(running and "Loop resumed after the rejoin." or "Idle.")

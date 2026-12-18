@@ -1,5 +1,10 @@
 # Update logs
 
+## v1.4 — 2026-12-18
+**Ajouté**
+- Onglet Challenges de retour (Play > Challenges) : état de chaque challenge avec sa map, cases Daily, Weekly, Regular (+ choix de Regular #1, #2, #3 quand Regular est coché).
+- Tasks > Challenges : « Do challenges as soon as possible ». La Task Farm quitte la farm dès qu'un challenge coché est dispo (sauf en Rift), le joue, puis reprend. Ordre : Daily → Weekly → Regular. Team et preset au choix.
+
 ## v1.3 — 2026-12-18
 **Ajouté**
 - Tasks > Halloween et Rift : option « Active trait ». Pour une unit à 2 traits, choisit lequel est actif pour la tâche. Le menu fait le swap gratuit du jeu au lobby (ex. Ulquiorra Primordial en Halloween, Unbound en Rift).
