@@ -16,7 +16,7 @@ local STATE = STATE or {
 	alive = function() return true end,
 	connect = function(signal, fn) return signal:Connect(fn) end,
 }
-STATE.version = "1.4" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
+STATE.version = "1.5" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
 STATE.refreshLists = {} -- dropdowns filled from the player's own teams/presets (PlayerData can arrive late)
 
 ----------------------------------------------------------------------
@@ -426,6 +426,7 @@ local SecTools = Window:Section({ Title = "Tools", Icon = "wrench", Opened = tru
 STATE.hiddenTab = setmetatable({}, { __index = function() return function() return STATE.hiddenTab end end })
 local TabStory = newTab(SecPlay, { Title = "Story", Icon = "book-open" })
 local TabChallenge = newTab(SecPlay, { Title = "Challenges", Icon = "swords" })
+local TabSprite = newTab(SecPlay, { Title = "Sprite farm", Icon = "sparkles" })
 local TabEclipse = newTab(SecPlay, { Title = "Eclipse", Icon = "sun" })
 local TabRaid = STATE.hiddenTab
 local TabPlay = STATE.hiddenTab
@@ -1004,6 +1005,8 @@ local taskFarm = {
 		Challenge = {},
 		-- Gem farm: Kings Tomb Mastery Act 1 Hard with the game's auto play (team + preset picked in the menu)
 		GemFarm = {},
+		-- Sprite farm (Sprite farm tab): Gem farm map with its own team/preset
+		Sprite = {},
 		-- Shiny Falcon hunt: Eclipse runs (right card) until 150 souls, trade + new quest at Broken Falcon (Story RedLake)
 		ShinyFalcon = {},
 	},
@@ -1029,7 +1032,7 @@ do
 	end)
 	function taskFarm.save()
 		local snap = {}
-		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg", "riftSkipHour", "rotate", "rotation", "scrap", "challenges" }) do snap[k] = taskFarm[k] end
+		for _, k in ipairs({ "enabled", "main", "rift", "forge", "tasks", "riftHour", "riftWins", "riftLosses", "current", "loadedTeam", "expUpg", "riftSkipHour", "rotate", "rotation", "scrap", "challenges", "sprite" }) do snap[k] = taskFarm[k] end
 		pcall(function() writefile(FILE, HttpService:JSONEncode(snap)) end)
 	end
 	local function now() return workspace:GetServerTimeNow() end
@@ -1043,7 +1046,7 @@ do
 	end
 	-- rift worth going to (clock based: portals only exist in the lobby)
 	function taskFarm.riftDue()
-		return taskFarm.rift and not taskFarm.scrapDue() and now() % 3600 < RIFT_LAST_ENTRY and taskFarm.riftLeft() > 0
+		return taskFarm.rift and not taskFarm.scrapDue() and not taskFarm.spriteDue() and now() % 3600 < RIFT_LAST_ENTRY and taskFarm.riftLeft() > 0
 			and taskFarm.riftSkipHour ~= hourStart() -- no portal found in the lobby this hour: don't bounce back
 	end
 	-- "Alternate": one main farm per hour, in list order (Halloween -> rift -> Boss Rush -> rift -> ...)
@@ -1070,11 +1073,64 @@ do
 		end
 		return false
 	end
+	-- Sprite farm (player's rule): like the Scrap quest, first and alone (no rift) until everything is full.
+	-- Gem farm until 125 Grey (the cap), then lobby: crafts the Grey into random colours
+	-- (5 Grey -> 1 colour, cap 50 each; 30 Grey -> 1 Rainbow, cap 25) until all are full, then turns itself off for good
+	local GREY_CAP = 125
+	local SPRITE_CAP = { Red = 50, Blue = 50, Green = 50, Purple = 50, Yellow = 50, Pink = 50, Rainbow = 25 }
+	local SPRITE_COST = { Rainbow = 30 } -- others: 5
+	function taskFarm.spriteRoom()
+		local room = {}
+		for c, cap in pairs(SPRITE_CAP) do
+			local left = cap - soulCount("Sprite" .. c)
+			if left > 0 then room[c] = left end
+		end
+		return room
+	end
+	function taskFarm.spriteDue()
+		if not taskFarm.sprite then return false end
+		if next(taskFarm.spriteRoom()) then return true end
+		taskFarm.sprite = false
+		taskFarm.save()
+		pcall(function() taskFarm.spriteToggle:Set(false) end)
+		notify("Sprite farm", "All colours at 50 and Rainbow at 25: done, back to the main farm.", 15, "check")
+		return false
+	end
+	function taskFarm.spriteFull()
+		return taskFarm.spriteDue() and soulCount("SpriteGrey") >= GREY_CAP
+	end
+	-- lobby: spends the Grey one craft at a time on a sprite picked at random among those not full (and affordable)
+	function taskFarm.spriteCraft()
+		if not taskFarm.spriteDue() then return end
+		local room, grey = taskFarm.spriteRoom(), soulCount("SpriteGrey")
+		local plan, made = {}, 0
+		while true do
+			local open = {}
+			for c, left in pairs(room) do
+				if left > 0 and grey >= (SPRITE_COST[c] or 5) then open[#open + 1] = c end
+			end
+			if #open == 0 then break end
+			local c = open[math.random(#open)]
+			room[c] -= 1
+			grey -= SPRITE_COST[c] or 5
+			plan[c] = (plan[c] or 0) + 1
+			made += 1
+		end
+		if made == 0 then return end
+		setStatus(("Sprite farm: crafting %d sprites…"):format(made))
+		for c, k in pairs(plan) do
+			pcall(function() Nodes.REQUEST_CRAFT_CRAFTING_RECIPE:FireServer("Sprite" .. c, 1, k) end)
+			task.wait(0.6)
+		end
+		task.wait(1)
+		taskFarm.spriteDue() -- all at 50 now: off
+	end
 	function taskFarm.challengeNext()
 		return taskFarm.challenges and nextChallenge(true) or nil
 	end
 	function taskFarm.mainNow()
 		if taskFarm.scrapDue() then return "Expedition" end
+		if taskFarm.spriteDue() then return "GemFarm" end
 		local list = taskFarm.rotate and type(taskFarm.rotation) == "table" and taskFarm.rotation or {}
 		if #list == 0 then return taskFarm.main end
 		return list[math.floor(now() / 3600) % #list + 1]
@@ -1145,12 +1201,13 @@ do
 		return FARM_OF[gm] ~= nil and FARM_OF[gm] ~= taskFarm.mainNow()
 	end
 	do -- self-check: a 2-farm rotation alternates every hour
-		local saved = { taskFarm.rotate, taskFarm.rotation, taskFarm.scrap }
+		local saved = { taskFarm.rotate, taskFarm.rotation, taskFarm.scrap, taskFarm.sprite }
 		-- scrap off during the check: an unfinished Scrap quest makes mainNow() "Expedition" (broke a friend's menu 2026-12-14)
-		taskFarm.rotate, taskFarm.rotation, taskFarm.scrap = true, { "Halloween", "BossRush" }, false
+		-- same for the Sprite farm (mainNow() "GemFarm"; broke the menu 2026-12-19)
+		taskFarm.rotate, taskFarm.rotation, taskFarm.scrap, taskFarm.sprite = true, { "Halloween", "BossRush" }, false, false
 		local a = taskFarm.mainNow()
-		taskFarm.rotate, taskFarm.rotation, taskFarm.scrap = saved[1], saved[2], saved[3]
-		assert(a == "Halloween" or a == "BossRush", "rotation self-check")
+		taskFarm.rotate, taskFarm.rotation, taskFarm.scrap, taskFarm.sprite = saved[1], saved[2], saved[3], saved[4]
+		if a ~= "Halloween" and a ~= "BossRush" then warn("[AE] rotation self-check failed: " .. tostring(a)) end -- never stop the menu for it
 	end
 	-- teams/presets of the player: TeamData has STRING keys ("1"), presets number keys; a never-renamed
 	-- entry has no Name (only DefaultName) -> label it so every player's list is complete
@@ -1361,7 +1418,8 @@ do
 			return
 		end
 		setExpUpgrade(false)
-		useTask((gm == "Rift" or gm == "Challenge") and gm or FARM_OF[gm] or taskFarm.mainNow())
+		useTask((gm == "Rift" or gm == "Challenge") and gm or (gm == "Mastery" and taskFarm.spriteDue()) and "Sprite"
+			or FARM_OF[gm] or taskFarm.mainNow())
 		if not autoplayOn() then pcall(function() Actions.SetAutoPlayEnabled(true) end) end
 		local ready = autoplayOn() and (gm ~= "SoulFurnace" or ensureForge())
 		-- not in a rift: a restart there used up one of the 2 hourly entries (12:00: Count 2 after 1 win)
@@ -1370,6 +1428,13 @@ do
 			setStatus("Task Farm: auto play ready → restarting the match")
 			pcall(function() Actions.GameRestart(true) end)
 			return
+		end
+		if gm == "Mastery" and taskFarm.spriteFull() and getResult() == nil then
+			setStatus("Sprite farm: 125 Grey → lobby to craft")
+			saveLoop()
+			returnToLobby()
+			waitFor(function() return not inGame() end, 15)
+			return true
 		end
 		if gm == "SoulFurnace" or gm == "Mastery" then
 			if taskFarm.riftDue() and getResult() == nil then
@@ -1412,6 +1477,7 @@ do
 			setStatus(("Task Farm: challenge %s → lobby"):format(res.Victory and "cleared" or "lost"))
 		else
 			leave = taskFarm.riftDue() or taskFarm.wrongFarm(res.Gamemode) or taskFarm.challengeNext() ~= nil
+				or (res.Gamemode == "Mastery" and taskFarm.spriteFull())
 				-- Eclipse: enough souls, or the eclipse moved to another map (every 30 min); Story = the NPC visit
 				or (res.Gamemode == "EclipseEvent" and (eclipseSouls() >= eclCfg.target or eclipseMap() ~= res.MapName))
 				or (res.Gamemode == "Story" and taskFarm.mainNow() == "ShinyFalcon")
@@ -1433,6 +1499,7 @@ do
 	function taskFarm.lobby()
 		restarted = false
 		setExpUpgrade(false)
+		taskFarm.spriteCraft()
 		if taskFarm.riftDue() then
 			local mine, free, open
 			for r in pairs(portals) do
@@ -1491,7 +1558,7 @@ do
 			return
 		end
 		local main = taskFarm.mainNow()
-		useTask(main)
+		useTask(main == "GemFarm" and taskFarm.spriteDue() and "Sprite" or main)
 		if main == "Halloween" then
 			if os.clock() - claimedAt > 300 then
 				claimedAt = os.clock()
@@ -2356,6 +2423,27 @@ chToggle = TabChallenge:Toggle({
 		end
 	end,
 })
+do -- Sprite farm tab (runs inside the Task Farm; its team/preset box is added with the Tasks tab)
+	local para = TabSprite:Paragraph({ Title = "Sprite farm", Desc = "…", Icon = "sparkles" })
+	taskFarm.spriteToggle = TabSprite:Toggle({
+		Title = "Farm sprites (colours to 50, Rainbow to 25)",
+		Desc = "Done first (before the main farm and the rift) when the Task Farm runs: Gem farm until 125 Grey, then crafts random sprites in the lobby (5 Grey a colour, 30 a Rainbow). Turns itself off when all are full.",
+		Value = taskFarm.sprite == true,
+		Callback = function(on) taskFarm.sprite = on taskFarm.save() end,
+	})
+	task.spawn(function()
+		while true do
+			pcall(function()
+				local t = { ("Grey: %d / 125"):format(soulCount("SpriteGrey")) }
+				for _, c in ipairs({ "Red", "Blue", "Green", "Purple", "Yellow", "Pink", "Rainbow" }) do
+					t[#t + 1] = ("%s: %d / %d"):format(c, soulCount("Sprite" .. c), c == "Rainbow" and 25 or 50)
+				end
+				para:SetDesc(table.concat(t, "\n"))
+			end)
+			task.wait(5)
+		end
+	end)
+end
 TabChallenge:Section({ Title = "Which challenges", Icon = "list-checks" })
 STATE.challengeChecks(TabChallenge)
 TabChallenge:Button({
@@ -3392,9 +3480,11 @@ do
 		Challenge = { "Challenges", "swords", "The ticked ones, as soon as they're available (leaves the farm for them), then back to the farm. Status: Challenges tab." },
 		ShinyFalcon = { "Shiny Falcon", "sparkles", "Eclipse (right card) to 150 souls, trade at Broken Falcon, new quest, until a Shiny Falcon. Trade item: Eclipse tab." },
 	}
-	for _, name in ipairs({ "Halloween", "BossRush", "GemFarm", "Expedition", "ShinyFalcon", "Rift", "Challenge" }) do
+	INFO.Sprite = { "Team & Auto Play", "users" }
+	for _, name in ipairs({ "Halloween", "BossRush", "GemFarm", "Expedition", "ShinyFalcon", "Rift", "Challenge", "Sprite" }) do
 		local info = INFO[name]
-		local S = Tab:Section({ Title = info[1], Icon = info[2], Box = true, BoxBorder = true, Opened = false })
+		-- Sprite: its box lives in the Sprite farm tab
+		local S = (name == "Sprite" and TabSprite or Tab):Section({ Title = info[1], Icon = info[2], Box = true, BoxBorder = true, Opened = name == "Sprite" })
 		if info[3] then S:Paragraph({ Title = info[3] }) end
 		if name == "Challenge" then
 			S:Toggle({

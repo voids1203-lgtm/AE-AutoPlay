@@ -1,5 +1,12 @@
 # Update logs
 
+## v1.5 — 2026-12-19
+**Ajouté**
+- Onglet Sprite farm (Play) : Gem farm (Kings Tomb Mastery) jusqu'à 125 Grey, puis craft au lobby de sprites au hasard (5 Grey une couleur, 30 un Rainbow) jusqu'à 50 par couleur et 25 Rainbow. Passe avant la main farm et le Rift, puis se coupe tout seul. Team et Auto Play preset à part.
+
+**Corrigé**
+- Le menu ne plante plus au chargement à cause de la vérification de la rotation (onglets vides).
+
 ## v1.4 — 2026-12-18
 **Ajouté**
 - Onglet Challenges de retour (Play > Challenges) : état de chaque challenge avec sa map, cases Daily, Weekly, Regular (+ choix de Regular #1, #2, #3 quand Regular est coché).
