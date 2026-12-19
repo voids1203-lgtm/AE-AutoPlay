@@ -1,5 +1,9 @@
 # Update logs
 
+## v1.6 — 2026-12-19
+**Changé**
+- Sprite farm : avant de crafter, TP Areas → Crafting, marche jusqu'à l'enclume, ouvre le menu Crafting et crafte avec le bouton du jeu, puis referme (plus de craft depuis le spawn).
+
 ## v1.5 — 2026-12-19
 **Ajouté**
 - Onglet Sprite farm (Play) : Gem farm (Kings Tomb Mastery) jusqu'à 125 Grey, puis craft au lobby de sprites au hasard (5 Grey une couleur, 30 un Rainbow) jusqu'à 50 par couleur et 25 Rainbow. Passe avant la main farm et le Rift, puis se coupe tout seul. Team et Auto Play preset à part.

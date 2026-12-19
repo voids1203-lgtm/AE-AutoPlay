@@ -16,7 +16,7 @@ local STATE = STATE or {
 	alive = function() return true end,
 	connect = function(signal, fn) return signal:Connect(fn) end,
 }
-STATE.version = "1.5" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
+STATE.version = "1.6" -- bump with every pushed update + a line in CHANGELOG.md (posted to Discord)
 STATE.refreshLists = {} -- dropdowns filled from the player's own teams/presets (PlayerData can arrive late)
 
 ----------------------------------------------------------------------
@@ -1117,11 +1117,31 @@ do
 			made += 1
 		end
 		if made == 0 then return end
+		setStatus(("Sprite farm: going to Crafting for %d sprites…"):format(made))
+		-- like a player (player's rule): Areas teleport, walk to the anvil, open its menu, craft, close
+		local function pause(x, y) task.wait(x + math.random() * (y - x)) end
+		local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+		local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+		local zone = workspace:FindFirstChild("InteractZones") and workspace.InteractZones:FindFirstChild("Crafting")
+		local prompt = zone and zone:FindFirstChildOfClass("ProximityPrompt")
+		if not (hrp and hum and prompt) then return end
+		pcall(function() Actions.TeleportToArea("Crafting") end)
+		if not waitFor(function() return (hrp.Position - zone.Position).Magnitude < 40 end, 10) then return end
+		pause(0.8, 1.6)
+		local away = hrp.Position - zone.Position
+		local goal = zone.Position + (away.Magnitude > 0.1 and away.Unit or Vector3.xAxis) * (3 + math.random() * 2)
+		hum:MoveTo(Vector3.new(goal.X, hrp.Position.Y, goal.Z))
+		waitFor(function() return (hrp.Position - zone.Position).Magnitude < prompt.MaxActivationDistance - 4 end, 8)
+		pause(0.5, 1.2)
+		pcall(function() fireproximityprompt(prompt) end)
+		pause(1, 1.8)
 		setStatus(("Sprite farm: crafting %d sprites…"):format(made))
 		for c, k in pairs(plan) do
-			pcall(function() Nodes.REQUEST_CRAFT_CRAFTING_RECIPE:FireServer("Sprite" .. c, 1, k) end)
-			task.wait(0.6)
+			pcall(function() Actions.CraftRecipe("Sprite" .. c, 1, k) end) -- the menu's own craft button
+			pause(0.7, 1.5)
 		end
+		pause(0.6, 1.2)
+		pcall(function() Actions.ToggleMenu("Crafting") end)
 		task.wait(1)
 		taskFarm.spriteDue() -- all at 50 now: off
 	end
